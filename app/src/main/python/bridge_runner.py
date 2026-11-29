@@ -294,6 +294,8 @@ def _parse_esp_signal_dict(raw_line: str, ts: Any = None) -> Optional[Dict[str, 
         "ts": eff_ts,
         "raw_line": text,
         "weight": None,
+        "est_g": None,
+        "hx711_ok": None,
         "barcode": None,
         "imu_stationary": None,
         "hands_present": None,
@@ -323,12 +325,32 @@ def _parse_esp_signal_dict(raw_line: str, ts: Any = None) -> Optional[Dict[str, 
                 raw_adc = _coerce_finite_float(obj[key])
                 if raw_adc is not None:
                     break
+        est_g = None
+        for key in ("est_g", "estimated_g", "display_g"):
+            if key in obj and obj[key] is not None:
+                est_g = _coerce_finite_float(obj[key])
+                if est_g is not None:
+                    break
 
-        if grams is not None:
-            result["weight"] = {"ts": eff_ts, "grams": grams, "kind": "grams", "value": grams}
-        elif raw_adc is not None:
+        hx711_ok = _coerce_optional_bool(obj.get("hx711_ok"))
+        if hx711_ok is not None:
+            result["hx711_ok"] = hx711_ok
+
+        # Raw ADC remains authoritative for server-side calibration even when est_g/display grams is present.
+        if raw_adc is not None:
             raw_int = int(round(raw_adc))
-            result["weight"] = {"ts": eff_ts, "raw": raw_int, "kind": "raw", "value": raw_int}
+            display_g = est_g if est_g is not None else grams
+            weight_entry: Dict[str, Any] = {"ts": eff_ts, "raw": raw_int, "kind": "raw", "value": raw_int}
+            if display_g is not None:
+                weight_entry["est_g"] = display_g
+                result["est_g"] = display_g
+            result["weight"] = weight_entry
+        elif grams is not None:
+            result["weight"] = {"ts": eff_ts, "grams": grams, "kind": "grams", "value": grams}
+            if est_g is not None:
+                result["est_g"] = est_g
+        elif est_g is not None:
+            result["est_g"] = est_g
 
         for key in ("imu_stationary", "imu", "stationary"):
             if key in obj and obj[key] is not None:
@@ -372,6 +394,8 @@ def _parse_esp_signal_dict(raw_line: str, ts: Any = None) -> Optional[Dict[str, 
         has_signal = any(
             [
                 result["weight"] is not None,
+                result["est_g"] is not None,
+                result["hx711_ok"] is not None,
                 result["barcode"] is not None,
                 result["imu_stationary"] is not None,
                 result["hands_present"] is not None,
@@ -406,14 +430,40 @@ def _parse_esp_signal_dict(raw_line: str, ts: Any = None) -> Optional[Dict[str, 
         if k_low in {"g", "w", "weight", "weight_g", "grams"}:
             num = _coerce_finite_float(v_clean)
             if num is not None:
-                result["weight"] = {"ts": eff_ts, "grams": num, "kind": "grams", "value": num}
+                if isinstance(result["weight"], dict) and "raw" in result["weight"]:
+                    result["weight"]["est_g"] = num
+                    result["est_g"] = num
+                else:
+                    result["weight"] = {"ts": eff_ts, "grams": num, "kind": "grams", "value": num}
                 recognized = True
                 continue
         elif k_low in {"raw", "hx711", "hx711_raw", "adc"}:
             num = _coerce_finite_float(v_clean)
             if num is not None:
                 raw_int = int(round(num))
-                result["weight"] = {"ts": eff_ts, "raw": raw_int, "kind": "raw", "value": raw_int}
+                prev_w = result["weight"]
+                est_val = result["est_g"]
+                if est_val is None and isinstance(prev_w, dict) and "grams" in prev_w:
+                    est_val = float(prev_w["grams"])
+                w_entry: Dict[str, Any] = {"ts": eff_ts, "raw": raw_int, "kind": "raw", "value": raw_int}
+                if est_val is not None:
+                    w_entry["est_g"] = est_val
+                    result["est_g"] = est_val
+                result["weight"] = w_entry
+                recognized = True
+                continue
+        elif k_low in {"est_g", "estimated_g", "display_g"}:
+            num = _coerce_finite_float(v_clean)
+            if num is not None:
+                result["est_g"] = num
+                if isinstance(result["weight"], dict) and "raw" in result["weight"]:
+                    result["weight"]["est_g"] = num
+                recognized = True
+                continue
+        elif k_low in {"hx711_ok"}:
+            flag = _coerce_optional_bool(v_clean)
+            if flag is not None:
+                result["hx711_ok"] = flag
                 recognized = True
                 continue
         elif k_low in {"b", "bc", "barcode", "code", "ean"}:
@@ -636,6 +686,8 @@ class _RelayController:
             "hands_present": None,
             "last_grams": None,
             "last_raw": None,
+            "last_est_g": None,
+            "hx711_ok": None,
             "battery_mv": None,
             "battery_pct": None,
             "samples_queued": 0,
@@ -817,29 +869,57 @@ class _RelayController:
             if parsed.get("battery_pct") is not None:
                 self._esp_state["battery_pct"] = float(parsed["battery_pct"])
 
+            prev_hx711_ok = self._esp_state["hx711_ok"]
+            hx711_ok = parsed.get("hx711_ok")
+            if hx711_ok is not None:
+                self._esp_state["hx711_ok"] = bool(hx711_ok)
+            elif isinstance(weight_info, dict):
+                self._esp_state["hx711_ok"] = True
+            hx711_ok_changed = (
+                self._esp_state["hx711_ok"] is not None
+                and self._esp_state["hx711_ok"] != prev_hx711_ok
+            )
+
             eff_imu = self._esp_state["imu_stationary"]
             eff_hands = self._esp_state["hands_present"]
 
             queued_weight = False
             if isinstance(weight_info, dict):
                 sample: Dict[str, Any] = {"ts": float(parsed["ts"])}
-                if "grams" in weight_info:
+                # Forward raw ADC counts authoritatively when present so server hx711_cal.json runs.
+                if "raw" in weight_info and weight_info["raw"] is not None:
+                    sample["raw"] = int(weight_info["raw"])
+                    est_g = _coerce_finite_float(weight_info.get("est_g"))
+                    if est_g is None:
+                        est_g = _coerce_finite_float(parsed.get("est_g"))
+                    self._esp_state["last_raw"] = sample["raw"]
+                    self._esp_state["last_est_g"] = est_g
+                    self._esp_state["last_grams"] = None
+                elif "grams" in weight_info and weight_info["grams"] is not None:
                     sample["grams"] = float(weight_info["grams"])
                     self._esp_state["last_grams"] = sample["grams"]
-                elif "raw" in weight_info:
-                    sample["raw"] = int(weight_info["raw"])
-                    self._esp_state["last_raw"] = sample["raw"]
-                if eff_imu is not None:
-                    sample["imu_stationary"] = eff_imu
-                if eff_hands is not None:
-                    sample["hands_present"] = eff_hands
-                self._esp_samples.append(sample)
-                self._esp_state["samples_queued"] += 1
-                queued_weight = True
+                    self._esp_state["last_raw"] = None
+                    self._esp_state["last_est_g"] = None
+                if "raw" in sample or "grams" in sample:
+                    if eff_imu is not None:
+                        sample["imu_stationary"] = eff_imu
+                    if eff_hands is not None:
+                        sample["hands_present"] = eff_hands
+                    self._esp_samples.append(sample)
+                    self._esp_state["samples_queued"] += 1
+                    queued_weight = True
+            elif parsed.get("est_g") is not None:
+                est_only = _coerce_finite_float(parsed.get("est_g"))
+                if est_only is not None:
+                    self._esp_state["last_est_g"] = est_only
 
             last_emit = float(self._esp_state["last_telemetry_emit_ts"])
-            should_emit = (now - last_emit) >= 0.25 or tare or bool(barcode) or (
-                self._esp_state["samples_queued"] == 1 and queued_weight
+            should_emit = (
+                (now - last_emit) >= 0.25
+                or tare
+                or bool(barcode)
+                or hx711_ok_changed
+                or (self._esp_state["samples_queued"] == 1 and queued_weight)
             )
             if should_emit:
                 self._esp_state["last_telemetry_emit_ts"] = now
@@ -862,10 +942,18 @@ class _RelayController:
 
         if should_emit:
             parts = []
-            if snap["last_grams"] is not None:
+            if snap["hx711_ok"] is False:
+                parts.append("HX711 unplugged")
+            elif snap["last_grams"] is not None:
                 parts.append(f"{snap['last_grams']:.1f}g")
+            elif snap["last_raw"] is not None and snap["last_est_g"] is not None:
+                disp_g = 0.0 if abs(snap["last_est_g"]) < 0.05 else snap["last_est_g"]
+                parts.append(f"{disp_g:.1f}g (raw)")
             elif snap["last_raw"] is not None:
                 parts.append(f"raw:{snap['last_raw']}")
+            elif snap["last_est_g"] is not None:
+                disp_g = 0.0 if abs(snap["last_est_g"]) < 0.05 else snap["last_est_g"]
+                parts.append(f"{disp_g:.1f}g")
             if snap["imu_stationary"] is True:
                 parts.append("Still")
             elif snap["imu_stationary"] is False:
@@ -882,6 +970,8 @@ class _RelayController:
                     "type": "esp_telemetry",
                     "grams": snap["last_grams"],
                     "raw": snap["last_raw"],
+                    "est_g": snap["last_est_g"],
+                    "hx711_ok": snap["hx711_ok"],
                     "imu_stationary": snap["imu_stationary"],
                     "hands_present": snap["hands_present"],
                     "battery_mv": snap["battery_mv"],

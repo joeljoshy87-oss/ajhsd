@@ -577,3 +577,164 @@ def test_esp_telemetry_batches_and_ws_source(tmp_path: Path) -> None:
         bridge_runner.stop_relay()
         esp_server.stop()
         colab_server.stop()
+
+
+def test_parse_esp_signal_raw_est_g_and_hx711_ok() -> None:
+    p_raw_est = json.loads(
+        bridge_runner.parse_esp_signal(
+            '{"raw": 2431224, "est_g": 125.4, "hx711_ok": true}',
+            ts=50.0,
+        )
+    )
+    assert p_raw_est["ok"] is True
+    assert p_raw_est["hx711_ok"] is True
+    assert p_raw_est["est_g"] == pytest.approx(125.4)
+    assert p_raw_est["weight"]["raw"] == 2431224
+    assert p_raw_est["weight"]["kind"] == "raw"
+    assert p_raw_est["weight"]["est_g"] == pytest.approx(125.4)
+    assert "grams" not in p_raw_est["weight"]
+
+    # Even if display grams is also present alongside raw, raw stays authoritative.
+    p_both = json.loads(
+        bridge_runner.parse_esp_signal(
+            '{"raw": 2431224, "grams": 125.4}',
+            ts=51.0,
+        )
+    )
+    assert p_both["ok"] is True
+    assert p_both["weight"]["raw"] == 2431224
+    assert "grams" not in p_both["weight"]
+    assert p_both["est_g"] == pytest.approx(125.4)
+
+    # Degraded HX711 offline heartbeat without weight fields parses cleanly.
+    p_unplugged = json.loads(bridge_runner.parse_esp_signal('{"hx711_ok": false}', ts=52.0))
+    assert p_unplugged["ok"] is True
+    assert p_unplugged["hx711_ok"] is False
+    assert p_unplugged["weight"] is None
+
+
+def test_esp_raw_est_g_and_hx711_unplugged_heartbeat(tmp_path: Path) -> None:
+    bundle_dir = _extract_mobile_zip(tmp_path / "bundle_esp_raw")
+    colab_server = _LocalWsServer()
+    esp_server = _LocalWsServer()
+    esp_server.auto_ack = False
+    colab_port = colab_server.start()
+    esp_port = esp_server.start()
+
+    try:
+        started = bridge_runner.start_relay(
+            f"ws://127.0.0.1:{colab_port}/ws/cart?token=tok",
+            str(bundle_dir),
+            esp_ws_url=f"ws://127.0.0.1:{esp_port}/ws",
+        )
+        assert started is True
+
+        _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "ws_status" and e.get("state") == "connected" for e in evs
+            )
+            and any(e.get("type") == "esp_status" and e.get("state") == "connected" for e in evs)
+        )
+
+        # 1) raw + est_g + hx711_ok:true -> forwards raw to Colab, displays est_g in UI badge.
+        res_ok = json.loads(
+            bridge_runner.ingest_esp_signal(
+                '{"raw": 2431224, "est_g": 125.4, "hx711_ok": true, '
+                '"imu_stationary": true, "hands_present": false, "battery_mv": 3950}',
+                ts=10.0,
+            )
+        )
+        assert res_ok["ok"] is True
+        assert res_ok["queued_weight"] is True
+
+        telem_ok = _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "esp_telemetry" and e.get("raw") == 2431224 for e in evs
+            )
+        )
+        ev_ok = next(e for e in telem_ok if e.get("type") == "esp_telemetry" and e.get("raw") == 2431224)
+        assert ev_ok["summary"] == "125.4g (raw) | Still | 3950mV"
+        assert ev_ok["est_g"] == pytest.approx(125.4)
+        assert ev_ok["grams"] is None
+        assert ev_ok["hx711_ok"] is True
+
+        assert _wait_until(
+            lambda: any(
+                json.loads(raw).get("type") == "weight_batch" for raw in colab_server.received_text
+            )
+        )
+        batch_samples_1 = [
+            sample
+            for raw in colab_server.received_text
+            for msg in [json.loads(raw)]
+            if msg.get("type") == "weight_batch"
+            for sample in msg.get("samples", [])
+        ]
+        assert any(
+            s.get("raw") == 2431224 and "grams" not in s and "est_g" not in s
+            and s.get("imu_stationary") is True and s.get("hands_present") is False
+            for s in batch_samples_1
+        )
+        sent_count_before_unplug = len(batch_samples_1)
+
+        # 2) Degraded heartbeat {"hx711_ok": false} -> no error, no queued weight, preserves sensors.
+        res_off = json.loads(bridge_runner.ingest_esp_signal('{"hx711_ok": false}', ts=10.2))
+        assert res_off["ok"] is True
+        assert res_off["queued_weight"] is False
+
+        telem_off = _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "esp_telemetry" and e.get("hx711_ok") is False for e in evs
+            )
+        )
+        ev_off = next(e for e in telem_off if e.get("type") == "esp_telemetry" and e.get("hx711_ok") is False)
+        assert ev_off["summary"] == "HX711 unplugged | Still | 3950mV"
+        assert ev_off["imu_stationary"] is True
+        assert ev_off["hands_present"] is False
+        assert ev_off["battery_mv"] == 3950
+        assert not any(
+            e.get("level") == "error" or "[Error]" in str(e.get("message", ""))
+            for e in telem_off
+        )
+
+        # Also verify degraded heartbeat received over mock ESP WebSocket does not error or queue weight.
+        esp_server.send_json({"hx711_ok": False})
+        time.sleep(0.2)
+
+        batch_samples_2 = [
+            sample
+            for raw in colab_server.received_text
+            for msg in [json.loads(raw)]
+            if msg.get("type") == "weight_batch"
+            for sample in msg.get("samples", [])
+        ]
+        assert len(batch_samples_2) == sent_count_before_unplug
+
+        # 3) Recovery when sensor is reconnected via ESP WS with raw + est_g.
+        esp_server.send_json({"raw": 2432052, "est_g": 225.4, "hx711_ok": True})
+        telem_rec = _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "esp_telemetry" and e.get("raw") == 2432052 for e in evs
+            )
+        )
+        ev_rec = next(e for e in telem_rec if e.get("type") == "esp_telemetry" and e.get("raw") == 2432052)
+        assert ev_rec["summary"] == "225.4g (raw) | Still | 3950mV"
+        assert ev_rec["hx711_ok"] is True
+        assert not any(
+            e.get("level") == "error" or "[Error]" in str(e.get("message", ""))
+            for e in telem_rec
+        )
+
+        assert _wait_until(
+            lambda: any(
+                s.get("raw") == 2432052 and "grams" not in s
+                for raw in colab_server.received_text
+                for msg in [json.loads(raw)]
+                if msg.get("type") == "weight_batch"
+                for s in msg.get("samples", [])
+            )
+        )
+    finally:
+        bridge_runner.stop_relay()
+        esp_server.stop()
+        colab_server.stop()

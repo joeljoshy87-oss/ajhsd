@@ -255,14 +255,59 @@ class RelayConfigTest {
         assertEquals("{\"grams\":100.0}", RelayConfig.normalizeCommandInput("{\"grams\":100.0}"))
         assertTrue(RelayConfig.formatCommandSummary("w 250.5").contains("250.5"))
 
-        val buf = StringBuilder("G:10.0\nG:20.0\n{\"grams\": 30.0}")
+        val buf = StringBuilder("G:10.0\nG:20.0\n{\"grams\": 30.0}\n")
         val msgs = EspTransportManager.extractCompleteMessages(buf)
         assertEquals(listOf("G:10.0", "G:20.0", "{\"grams\": 30.0}"), msgs)
         assertEquals("", buf.toString())
 
+        val partialJsonNoNewline = StringBuilder("{\"grams\": 30.0}")
+        assertTrue(EspTransportManager.extractCompleteMessages(partialJsonNoNewline).isEmpty())
+        assertEquals("{\"grams\": 30.0}", partialJsonNoNewline.toString())
+
         val partial = StringBuilder("{\"grams\": 45")
         assertTrue(EspTransportManager.extractCompleteMessages(partial).isEmpty())
         assertEquals("{\"grams\": 45", partial.toString())
+    }
+
+    @Test
+    fun bleExtractCompleteMessages_reconstructsMultiChunkMtuPacketsOnlyOnNewline() {
+        // Simulate MTU=23 (20-byte BLE notifications) splitting multiple JSON packets
+        val stream20 = "{\"raw\":2431224,\"est_g\":125.4,\"hx711_ok\":true}\n" +
+            "{\"raw\":2431300,\"est_g\":134.6,\"hx711_ok\":true}\r\n"
+        val buf20 = StringBuilder()
+        val emitted20 = mutableListOf<String>()
+        var idx = 0
+        while (idx < stream20.length) {
+            val end = minOf(idx + 20, stream20.length)
+            buf20.append(stream20.substring(idx, end))
+            emitted20.addAll(EspTransportManager.extractCompleteMessages(buf20))
+            idx = end
+        }
+        assertEquals(
+            listOf(
+                "{\"raw\":2431224,\"est_g\":125.4,\"hx711_ok\":true}",
+                "{\"raw\":2431300,\"est_g\":134.6,\"hx711_ok\":true}"
+            ),
+            emitted20
+        )
+        assertEquals("", buf20.toString())
+
+        // Simulate MTU=128 notifications with nested braces and partial second packet
+        val buf128 = StringBuilder()
+        buf128.append("{\"hx711_ok\":false}\n{\"meta\":{\"ch\":1},\"raw\":2431224")
+        assertEquals(listOf("{\"hx711_ok\":false}"), EspTransportManager.extractCompleteMessages(buf128))
+        assertEquals("{\"meta\":{\"ch\":1},\"raw\":2431224", buf128.toString())
+
+        // Even when closing brace arrives without \n, stay buffered until \n
+        buf128.append(",\"est_g\":125.4}")
+        assertTrue(EspTransportManager.extractCompleteMessages(buf128).isEmpty())
+
+        buf128.append("\n")
+        assertEquals(
+            listOf("{\"meta\":{\"ch\":1},\"raw\":2431224,\"est_g\":125.4}"),
+            EspTransportManager.extractCompleteMessages(buf128)
+        )
+        assertEquals("", buf128.toString())
     }
 
     private fun buildZipBytes(entries: Map<String, String>): ByteArray {

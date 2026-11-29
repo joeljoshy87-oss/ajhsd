@@ -353,14 +353,41 @@ class EspTransportManager(
                         return
                     }
                     if (newState == BluetoothProfile.STATE_CONNECTED) {
-                        onStatus("connecting", "[ESP] BLE connected; discovering services...")
+                        onStatus("connecting", "[ESP] BLE connected; requesting MTU 128...")
                         try {
-                            g.discoverServices()
+                            if (!g.requestMtu(128)) {
+                                onStatus("connecting", "[ESP] BLE MTU request unsupported; discovering services...")
+                                if (!g.discoverServices()) {
+                                    onStatus("reconnecting", "[ESP] BLE service discovery failed to start")
+                                    doneLatch.countDown()
+                                }
+                            }
                         } catch (_: SecurityException) {
                             doneLatch.countDown()
                         }
                     } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                         onStatus("reconnecting", "[ESP] BLE disconnected (status=$status)")
+                        doneLatch.countDown()
+                    }
+                }
+
+                override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+                    if (!running.get()) {
+                        doneLatch.countDown()
+                        return
+                    }
+                    val mtuLabel = if (status == BluetoothGatt.GATT_SUCCESS) {
+                        "MTU=$mtu"
+                    } else {
+                        "MTU=$mtu (status=$status)"
+                    }
+                    onStatus("connecting", "[ESP] BLE $mtuLabel; discovering services...")
+                    try {
+                        if (!g.discoverServices()) {
+                            onStatus("reconnecting", "[ESP] BLE service discovery failed to start")
+                            doneLatch.countDown()
+                        }
+                    } catch (_: SecurityException) {
                         doneLatch.countDown()
                     }
                 }
@@ -465,6 +492,12 @@ class EspTransportManager(
             rxBuffer.append(chunk)
             if (rxBuffer.length > 4096) {
                 rxBuffer.delete(0, rxBuffer.length - 2048)
+                val nextNl = rxBuffer.indexOf("\n")
+                if (nextNl >= 0) {
+                    rxBuffer.delete(0, nextNl + 1)
+                } else {
+                    rxBuffer.setLength(0)
+                }
             }
             extractCompleteMessages(rxBuffer).forEach(onLine)
         }
@@ -527,8 +560,9 @@ class EspTransportManager(
         }
 
         /**
-         * Extracts newline-delimited messages from a streaming BLE/chunked buffer,
-         * and also flushes complete single JSON `{...}` objects even without trailing `\n`.
+         * Extracts complete `\n`-delimited messages from a streaming BLE/chunked buffer.
+         * Partial fragments without a trailing `\n` remain buffered until completed so
+         * multi-chunk JSON packets (MTU 23 or 128) are never emitted torn.
          */
         fun extractCompleteMessages(buffer: StringBuilder): List<String> {
             val out = mutableListOf<String>()
@@ -539,26 +573,6 @@ class EspTransportManager(
                 buffer.delete(0, nlIdx + 1)
                 if (line.isNotEmpty()) {
                     out.add(line)
-                }
-            }
-            val rem = buffer.toString().trim()
-            if (rem.startsWith("{") && rem.endsWith("}")) {
-                var depth = 0
-                var balanced = false
-                for (i in rem.indices) {
-                    when (rem[i]) {
-                        '{' -> depth++
-                        '}' -> {
-                            depth--
-                            if (depth == 0 && i == rem.lastIndex) {
-                                balanced = true
-                            }
-                        }
-                    }
-                }
-                if (balanced) {
-                    out.add(rem)
-                    buffer.setLength(0)
                 }
             }
             return out

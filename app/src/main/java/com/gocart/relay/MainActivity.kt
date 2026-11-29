@@ -3,6 +3,11 @@ package com.gocart.relay
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
+import android.bluetooth.le.BluetoothLeScanner
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -11,10 +16,13 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.widget.ArrayAdapter
 import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -41,6 +49,11 @@ class MainActivity : AppCompatActivity() {
     private var espVisible = false
     private var pendingBtAction: (() -> Unit)? = null
     private var lastRenderedLogs: List<String>? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var activeBleScanner: BluetoothLeScanner? = null
+    private var activeBleScanCallback: ScanCallback? = null
+    private var activeBleScanTimeoutRunnable: Runnable? = null
+    private var activeEspPickerDialog: AlertDialog? = null
 
     private val zipPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -61,13 +74,13 @@ class MainActivity : AppCompatActivity() {
     private val bluetoothPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val allGranted = results.values.all { it }
+        val allGranted = results.values.isNotEmpty() && results.values.all { it }
         val action = pendingBtAction
         pendingBtAction = null
         if (allGranted) {
             action?.invoke()
         } else {
-            val msg = "Bluetooth permission is needed to connect ESP via BT/BLE."
+            val msg = "Bluetooth permission is needed to scan/connect ESP via BT/BLE."
             RelayStateRepository.appendLog("[Perm] $msg")
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
@@ -90,6 +103,11 @@ class MainActivity : AppCompatActivity() {
         bindListeners()
         observeUiState()
         requestNotificationPermissionIfNeeded()
+    }
+
+    override fun onStop() {
+        stopActiveBleScan()
+        super.onStop()
     }
 
     private fun applyEdgeToEdgeInsets() {
@@ -220,8 +238,13 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun ensureBluetoothPermissions(onGranted: () -> Unit) {
-        if (EspTransportManager.hasBluetoothConnectPermission(this)) {
+    private fun ensureBluetoothPermissions(
+        requireScan: Boolean = false,
+        onGranted: () -> Unit
+    ) {
+        val hasConnect = EspTransportManager.hasBluetoothConnectPermission(this)
+        val hasScan = !requireScan || EspTransportManager.hasBluetoothScanPermission(this)
+        if (hasConnect && hasScan) {
             onGranted()
             return
         }
@@ -233,34 +256,58 @@ class MainActivity : AppCompatActivity() {
                     Manifest.permission.BLUETOOTH_SCAN
                 )
             )
+        } else if (requireScan) {
+            pendingBtAction = onGranted
+            bluetoothPermissionLauncher.launch(
+                arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            )
         } else {
             onGranted()
         }
     }
 
     @SuppressLint("MissingPermission")
+    private fun stopActiveBleScan() {
+        activeBleScanTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeBleScanTimeoutRunnable = null
+        val scanner = activeBleScanner
+        val callback = activeBleScanCallback
+        activeBleScanner = null
+        activeBleScanCallback = null
+        if (scanner != null && callback != null && EspTransportManager.hasBluetoothScanPermission(this)) {
+            try {
+                scanner.stopScan(callback)
+            } catch (_: SecurityException) {
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
     private fun showEspPickerDialog() {
-        val labels = mutableListOf(
-            "Wi-Fi UDP Listen (${RelayConfig.DEFAULT_ESP_UDP_URL})",
-            "Wi-Fi TCP Stream (tcp://192.168.4.1:81)",
-            "Wi-Fi HTTP Poll (http://192.168.4.1/telemetry)",
-            "Wi-Fi WebSocket (ws://192.168.4.1:81)"
-        )
-        val values = mutableListOf(
-            RelayConfig.DEFAULT_ESP_UDP_URL,
-            "tcp://192.168.4.1:81",
-            "http://192.168.4.1/telemetry",
-            "ws://192.168.4.1:81"
+        stopActiveBleScan()
+        activeEspPickerDialog?.dismiss()
+        activeEspPickerDialog = null
+
+        val options = mutableListOf(
+            EspPickerOption("Wi-Fi UDP Listen (${RelayConfig.DEFAULT_ESP_UDP_URL})", RelayConfig.DEFAULT_ESP_UDP_URL),
+            EspPickerOption("Wi-Fi TCP Stream (tcp://192.168.4.1:81)", "tcp://192.168.4.1:81"),
+            EspPickerOption("Wi-Fi HTTP Poll (http://192.168.4.1/telemetry)", "http://192.168.4.1/telemetry"),
+            EspPickerOption("Wi-Fi WebSocket (ws://192.168.4.1:81)", "ws://192.168.4.1:81")
         )
 
-        val btGranted = EspTransportManager.hasBluetoothConnectPermission(this)
+        val btConnectGranted = EspTransportManager.hasBluetoothConnectPermission(this)
+        val btScanGranted = EspTransportManager.hasBluetoothScanPermission(this)
         val btAdapter = EspTransportManager.getBluetoothAdapter(this)
-        var btPermPromptIdx = -1
+        var scanStatusOption: EspPickerOption? = null
 
-        if (!btGranted) {
-            btPermPromptIdx = labels.size
-            labels.add("Bluetooth: Grant permission to list paired ESP devices...")
-            values.add("")
+        if (!btConnectGranted) {
+            options.add(
+                EspPickerOption(
+                    label = "Bluetooth: Grant permission to scan & list ESP devices...",
+                    action = EspPickerAction.REQUEST_BT_PERMISSION
+                )
+            )
         } else if (btAdapter != null) {
             val bonded = try {
                 btAdapter.bondedDevices.orEmpty().sortedBy { it.name ?: it.address }
@@ -268,44 +315,263 @@ class MainActivity : AppCompatActivity() {
                 emptySet<BluetoothDevice>()
             }
             for (dev in bonded) {
-                val addr = dev.address ?: continue
-                val devName = dev.name?.takeIf { it.isNotBlank() } ?: "BT Device"
+                val addr = dev.address?.uppercase(Locale.US) ?: continue
+                val devName = try {
+                    dev.name?.takeIf { it.isNotBlank() }
+                } catch (_: SecurityException) {
+                    null
+                } ?: "BT Device"
                 when (dev.type) {
                     BluetoothDevice.DEVICE_TYPE_LE -> {
-                        labels.add("BLE: $devName ($addr)")
-                        values.add("ble://$addr")
+                        options.add(EspPickerOption("BLE (Paired): $devName ($addr)", "ble://$addr"))
                     }
                     BluetoothDevice.DEVICE_TYPE_DUAL -> {
-                        labels.add("BLE (Dual): $devName ($addr)")
-                        values.add("ble://$addr")
-                        labels.add("BT Classic (Dual): $devName ($addr)")
-                        values.add("bt://$addr")
+                        options.add(EspPickerOption("BLE (Paired Dual): $devName ($addr)", "ble://$addr"))
+                        options.add(EspPickerOption("BT Classic (Paired Dual): $devName ($addr)", "bt://$addr"))
                     }
                     else -> {
-                        labels.add("BT Classic: $devName ($addr)")
-                        values.add("bt://$addr")
+                        options.add(EspPickerOption("BT Classic (Paired): $devName ($addr)", "bt://$addr"))
                     }
+                }
+            }
+
+            if (!btScanGranted) {
+                options.add(
+                    EspPickerOption(
+                        label = "BLE Scan: Grant permission to scan nearby BLE devices...",
+                        action = EspPickerAction.REQUEST_BT_PERMISSION
+                    )
+                )
+            } else if (!btAdapter.isEnabled) {
+                options.add(
+                    EspPickerOption(
+                        label = "BLE Scan: Turn on Bluetooth to scan nearby devices",
+                        action = EspPickerAction.NOOP
+                    )
+                )
+            } else {
+                val scanRow = EspPickerOption(
+                    label = "BLE Scan: Scanning nearby devices (5s)...",
+                    action = EspPickerAction.TRIGGER_BLE_SCAN
+                )
+                scanStatusOption = scanRow
+                options.add(scanRow)
+            }
+        }
+
+        val clearOption = EspPickerOption("Disable ESP Sensor (Clear)", "")
+        options.add(clearOption)
+
+        val labels = options.map { it.label }.toMutableList()
+        val adapter = ArrayAdapter(this, android.R.layout.select_dialog_item, labels)
+
+        fun syncAdapter() {
+            labels.clear()
+            options.forEach { labels.add(it.label) }
+            adapter.notifyDataSetChanged()
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Select ESP Telemetry Source")
+            .setAdapter(adapter, null)
+            .setNeutralButton("Scan BLE (5s)", null)
+            .setNegativeButton("Cancel") { _, _ -> stopActiveBleScan() }
+            .create()
+
+        dialog.setOnCancelListener { stopActiveBleScan() }
+        dialog.setOnDismissListener {
+            stopActiveBleScan()
+            if (activeEspPickerDialog === dialog) {
+                activeEspPickerDialog = null
+            }
+        }
+
+        var scanFoundCount = 0
+
+        fun updateScanRow(text: String) {
+            scanStatusOption?.label = text
+            syncAdapter()
+        }
+
+        fun handleDiscoveredBleDevice(result: ScanResult) {
+            if (!dialog.isShowing) return
+            val device = result.device ?: return
+            val mac = device.address?.uppercase(Locale.US) ?: return
+            val endpointUri = "ble://$mac"
+            if (options.any {
+                    it.action == EspPickerAction.SELECT_ENDPOINT &&
+                        it.value.equals(endpointUri, ignoreCase = true)
+                }
+            ) {
+                return
+            }
+
+            val record = result.scanRecord
+            val scanName = record?.deviceName?.trim()?.takeIf { it.isNotEmpty() }
+            val devName = if (EspTransportManager.hasBluetoothConnectPermission(this)) {
+                try {
+                    device.name?.trim()?.takeIf { it.isNotEmpty() }
+                } catch (_: SecurityException) {
+                    null
+                }
+            } else {
+                null
+            }
+            val displayName = scanName ?: devName
+            val hasNusUuid = record?.serviceUuids
+                ?.any { it.uuid == EspTransportManager.NUS_SERVICE_UUID } == true
+            val isGoCart = displayName?.contains("GoCart", ignoreCase = true) == true || hasNusUuid
+            if (!isGoCart && displayName == null) {
+                return
+            }
+
+            val finalName = displayName ?: "GoCart-Scale"
+            val label = if (isGoCart) {
+                "BLE (Found): $finalName ($mac)"
+            } else {
+                "BLE (Nearby): $finalName ($mac)"
+            }
+            val newOption = EspPickerOption(label = label, value = endpointUri)
+
+            val scanIdx = scanStatusOption?.let { options.indexOf(it) } ?: -1
+            val clearIdx = options.indexOf(clearOption)
+            val insertIdx = when {
+                isGoCart && scanIdx >= 0 -> scanIdx + 1
+                clearIdx >= 0 -> clearIdx
+                else -> options.size
+            }
+            options.add(insertIdx, newOption)
+            scanFoundCount++
+            if (activeBleScanCallback != null) {
+                scanStatusOption?.label = "BLE Scan: Scanning... ($scanFoundCount found)"
+            }
+            syncAdapter()
+        }
+
+        fun startBleScan() {
+            stopActiveBleScan()
+            if (!dialog.isShowing) return
+            if (!EspTransportManager.hasBluetoothConnectPermission(this) ||
+                !EspTransportManager.hasBluetoothScanPermission(this)
+            ) {
+                dialog.dismiss()
+                ensureBluetoothPermissions(requireScan = true) { showEspPickerDialog() }
+                return
+            }
+            val adapterNow = EspTransportManager.getBluetoothAdapter(this)
+            if (adapterNow == null || !adapterNow.isEnabled) {
+                updateScanRow("BLE Scan: Turn on Bluetooth to scan nearby devices")
+                Toast.makeText(this, "Turn on Bluetooth to scan BLE devices.", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val scanner = adapterNow.bluetoothLeScanner
+            if (scanner == null) {
+                updateScanRow("BLE Scan: BLE scanner unavailable on this device")
+                return
+            }
+
+            scanFoundCount = options.count {
+                it.label.startsWith("BLE (Found):") || it.label.startsWith("BLE (Nearby):")
+            }
+            updateScanRow("BLE Scan: Scanning nearby devices (5s)...")
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.text = "Scanning..."
+
+            val scanCallback = object : ScanCallback() {
+                override fun onScanResult(callbackType: Int, result: ScanResult) {
+                    runOnUiThread {
+                        if (activeBleScanCallback !== this || !dialog.isShowing) return@runOnUiThread
+                        handleDiscoveredBleDevice(result)
+                    }
+                }
+
+                override fun onBatchScanResults(results: MutableList<ScanResult>) {
+                    runOnUiThread {
+                        if (activeBleScanCallback !== this || !dialog.isShowing) return@runOnUiThread
+                        for (res in results) {
+                            handleDiscoveredBleDevice(res)
+                        }
+                    }
+                }
+
+                override fun onScanFailed(errorCode: Int) {
+                    runOnUiThread {
+                        if (activeBleScanCallback !== this) return@runOnUiThread
+                        stopActiveBleScan()
+                        if (dialog.isShowing) {
+                            updateScanRow("BLE Scan failed (code=$errorCode) — tap to retry")
+                            dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.text = "Scan BLE (5s)"
+                        }
+                    }
+                }
+            }
+
+            val settings = ScanSettings.Builder()
+                .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                .build()
+
+            val timeoutRunnable = Runnable {
+                stopActiveBleScan()
+                if (dialog.isShowing) {
+                    val summary = if (scanFoundCount > 0) {
+                        "BLE Scan: Done ($scanFoundCount found) — tap to rescan"
+                    } else {
+                        "BLE Scan: No new BLE devices found — tap to rescan"
+                    }
+                    updateScanRow(summary)
+                    dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.text = "Scan BLE (5s)"
+                }
+            }
+
+            activeBleScanner = scanner
+            activeBleScanCallback = scanCallback
+            activeBleScanTimeoutRunnable = timeoutRunnable
+
+            try {
+                scanner.startScan(emptyList<ScanFilter>(), settings, scanCallback)
+                mainHandler.postDelayed(timeoutRunnable, BLE_SCAN_TIMEOUT_MS)
+            } catch (se: SecurityException) {
+                stopActiveBleScan()
+                updateScanRow("BLE Scan: Bluetooth permission denied")
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.text = "Scan BLE (5s)"
+                RelayStateRepository.appendLog("[Perm] BLE scan permission denied: ${se.message}")
+            } catch (t: Throwable) {
+                stopActiveBleScan()
+                updateScanRow("BLE Scan error: ${t.message ?: "unknown"}")
+                dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.text = "Scan BLE (5s)"
+            }
+        }
+
+        activeEspPickerDialog = dialog
+        dialog.show()
+
+        dialog.listView?.setOnItemClickListener { _, _, which, _ ->
+            val picked = options.getOrNull(which) ?: return@setOnItemClickListener
+            when (picked.action) {
+                EspPickerAction.REQUEST_BT_PERMISSION -> {
+                    stopActiveBleScan()
+                    dialog.dismiss()
+                    ensureBluetoothPermissions(requireScan = true) { showEspPickerDialog() }
+                }
+                EspPickerAction.TRIGGER_BLE_SCAN -> {
+                    startBleScan()
+                }
+                EspPickerAction.NOOP -> Unit
+                EspPickerAction.SELECT_ENDPOINT -> {
+                    stopActiveBleScan()
+                    binding.etEspEndpoint.setText(picked.value)
+                    prefs.edit().putString(KEY_ESP_URL, picked.value).apply()
+                    dialog.dismiss()
                 }
             }
         }
 
-        val clearIdx = labels.size
-        labels.add("Disable ESP Sensor (Clear)")
-        values.add("")
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.setOnClickListener {
+            startBleScan()
+        }
 
-        AlertDialog.Builder(this)
-            .setTitle("Select ESP Telemetry Source")
-            .setItems(labels.toTypedArray()) { _, which ->
-                if (which == btPermPromptIdx) {
-                    ensureBluetoothPermissions { showEspPickerDialog() }
-                    return@setItems
-                }
-                val chosen = if (which == clearIdx) "" else values[which]
-                binding.etEspEndpoint.setText(chosen)
-                prefs.edit().putString(KEY_ESP_URL, chosen).apply()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        if (btConnectGranted && btScanGranted && btAdapter != null && btAdapter.isEnabled) {
+            startBleScan()
+        }
     }
 
     private fun importMobileZip(uri: Uri) {
@@ -367,7 +633,7 @@ class MainActivity : AppCompatActivity() {
                     espSpec.mode == EspTransportMode.BLUETOOTH_BLE
                 )
         ) {
-            ensureBluetoothPermissions(launchRelay)
+            ensureBluetoothPermissions(requireScan = false, onGranted = launchRelay)
         } else {
             launchRelay()
         }
@@ -481,6 +747,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private enum class EspPickerAction {
+        SELECT_ENDPOINT,
+        REQUEST_BT_PERMISSION,
+        TRIGGER_BLE_SCAN,
+        NOOP
+    }
+
+    private data class EspPickerOption(
+        var label: String,
+        val value: String = "",
+        val action: EspPickerAction = EspPickerAction.SELECT_ENDPOINT
+    )
+
     private class SimpleTextWatcher(private val onChanged: (String) -> Unit) : TextWatcher {
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
@@ -495,6 +774,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_RTMP_URL = "rtmp_url"
         private const val KEY_CAM2_URL = "cam2_url"
         private const val KEY_ESP_URL = "esp_url"
+        private const val BLE_SCAN_TIMEOUT_MS = 5_000L
 
         private val COLOR_GREEN = Color.parseColor("#3FB950")
         private val COLOR_RED = Color.parseColor("#F85149")
