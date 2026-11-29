@@ -1,32 +1,66 @@
-name: Build Android APK
-on: [push]
+name: Build GoCart Relay APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
 
 jobs:
-  build:
+  build-debug-apk:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android project directory
+        id: project
+        shell: bash
+        run: |
+          if [ -f "build.gradle.kts" ] && [ -f "settings.gradle.kts" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          elif [ -f "android_app/build.gradle.kts" ]; then
+            echo "dir=android_app" >> "$GITHUB_OUTPUT"
+          else
+            echo "Could not locate build.gradle.kts at repo root or android_app/" >&2
+            exit 1
+          fi
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
+          distribution: temurin
           java-version: '17'
-          distribution: 'temurin'
 
-      - name: Setup Gradle
+      - name: Set up Python 3.12
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.11.1
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
 
-      - name: Create missing env and keystore files
+      - name: Run unit tests and assemble debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
         run: |
-          echo 'GEMINI_API_KEY="NONE"' > .env.example
-          echo 'GEMINI_API_KEY="NONE"' > .env
-          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          gradle testDebugUnitTest assembleDebug --no-daemon \
+            -PchaquoPyVer=3.12 \
+            -PchaquoBuildPython=${{ steps.setup-python.outputs.python-path }}
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
+      - name: Stage debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: cp app/build/outputs/apk/debug/app-debug.apk gocart-relay-debug.apk
 
-      - name: Upload APK
+      - name: Upload debug APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: gocart-relay-debug
+          path: ${{ steps.project.outputs.dir }}/gocart-relay-debug.apk
+          if-no-files-found: error
