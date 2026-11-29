@@ -26,6 +26,8 @@ data class RelayUiState(
     val droppedFrames: Int = 0,
     val cartItems: Int = 0,
     val cartTotalCents: Int = 0,
+    val espConnected: Boolean = false,
+    val espStatusText: String = "ESP: OFF",
     val lastEventMessage: String = "",
     val logs: List<String> = emptyList()
 ) {

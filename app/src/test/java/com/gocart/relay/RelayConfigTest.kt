@@ -199,6 +199,72 @@ class RelayConfigTest {
         assertEquals(320 to 240, RtmpFrameGrabber.computeScaledDimensions(320, 240))
     }
 
+    @Test
+    fun parseEspEndpoint_validatesWifiAndBluetoothSchemes() {
+        assertEquals(EspTransportMode.NONE, RelayConfig.parseEspEndpoint("")?.mode)
+        assertEquals(EspTransportMode.NONE, RelayConfig.parseEspEndpoint(null)?.mode)
+
+        val udp = RelayConfig.parseEspEndpoint("udp://8888")!!
+        assertEquals(EspTransportMode.UDP, udp.mode)
+        assertEquals(8888, udp.port)
+        assertEquals("0.0.0.0", udp.host)
+
+        val tcpBare = RelayConfig.parseEspEndpoint("192.168.4.1:81")!!
+        assertEquals(EspTransportMode.TCP, tcpBare.mode)
+        assertEquals("192.168.4.1", tcpBare.host)
+        assertEquals(81, tcpBare.port)
+
+        val http = RelayConfig.parseEspEndpoint("http://192.168.4.1/telemetry")!!
+        assertEquals(EspTransportMode.HTTP, http.mode)
+        assertEquals("http://192.168.4.1/telemetry", http.normalizedUrl)
+
+        val ws = RelayConfig.parseEspEndpoint("ws://192.168.4.1:81/ws")!!
+        assertEquals(EspTransportMode.WEBSOCKET, ws.mode)
+
+        val bt = RelayConfig.parseEspEndpoint("bt://aa:bb:cc:dd:ee:ff")!!
+        assertEquals(EspTransportMode.BLUETOOTH_CLASSIC, bt.mode)
+        assertEquals("AA:BB:CC:DD:EE:FF", bt.btAddress)
+
+        val btBare = RelayConfig.parseEspEndpoint("11:22:33:44:55:66")!!
+        assertEquals(EspTransportMode.BLUETOOTH_CLASSIC, btBare.mode)
+        assertEquals("11:22:33:44:55:66", btBare.btAddress)
+
+        val ble = RelayConfig.parseEspEndpoint("ble://aa:bb:cc:dd:ee:ff")!!
+        assertEquals(EspTransportMode.BLUETOOTH_BLE, ble.mode)
+        assertEquals("AA:BB:CC:DD:EE:FF", ble.btAddress)
+
+        assertNull(RelayConfig.parseEspEndpoint("udp://99999"))
+        assertNull(RelayConfig.parseEspEndpoint("bt://not-a-mac"))
+        assertNull(RelayConfig.parseEspEndpoint("ftp://192.168.1.1:80"))
+
+        val invalidStart = RelayConfig.validateStart(
+            bundleLoaded = true,
+            colabUrl = "https://demo.trycloudflare.com/?token=abc",
+            rtmpUrl = RelayConfig.DEFAULT_RTMP_URL,
+            espEndpoint = "bt://invalid"
+        )
+        assertFalse(invalidStart.ok)
+    }
+
+    @Test
+    fun espCommands_andBleChunkFraming_workCleanly() {
+        assertEquals("w 250.5", RelayConfig.normalizeCommandInput("w 250.5"))
+        assertEquals("raw 84210", RelayConfig.normalizeCommandInput("raw 84210"))
+        assertEquals("G:199.5", RelayConfig.normalizeCommandInput("g:199.5"))
+        assertEquals("RAW:1234", RelayConfig.normalizeCommandInput("RAW:1234"))
+        assertEquals("{\"grams\":100.0}", RelayConfig.normalizeCommandInput("{\"grams\":100.0}"))
+        assertTrue(RelayConfig.formatCommandSummary("w 250.5").contains("250.5"))
+
+        val buf = StringBuilder("G:10.0\nG:20.0\n{\"grams\": 30.0}")
+        val msgs = EspTransportManager.extractCompleteMessages(buf)
+        assertEquals(listOf("G:10.0", "G:20.0", "{\"grams\": 30.0}"), msgs)
+        assertEquals("", buf.toString())
+
+        val partial = StringBuilder("{\"grams\": 45")
+        assertTrue(EspTransportManager.extractCompleteMessages(partial).isEmpty())
+        assertEquals("{\"grams\": 45", partial.toString())
+    }
+
     private fun buildZipBytes(entries: Map<String, String>): ByteArray {
         val baos = ByteArrayOutputStream()
         ZipOutputStream(baos).use { zos ->

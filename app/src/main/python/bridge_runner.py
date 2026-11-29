@@ -30,8 +30,12 @@ import websockets  # type: ignore
 _MAX_CLIENT_FPS = 12.0
 _DEFAULT_ACK_TIMEOUT_S = 2.0
 _DEFAULT_MAX_BACKOFF_S = 15.0
+_WEIGHT_FLUSH_INTERVAL_S = 0.10
+_ESP_WEIGHT_DEQUE_MAXLEN = 4096
 _MAX_EVENT_QUEUE_SIZE = 512
 _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
+_ESP_TRUE_WORDS = frozenset({"1", "true", "yes", "on", "still", "stationary"})
+_ESP_FALSE_WORDS = frozenset({"0", "false", "no", "off", "moving", "motion"})
 
 _STATE_LOCK = threading.Lock()
 _BUNDLE_STATE: Dict[str, Any] = {
@@ -40,6 +44,7 @@ _BUNDLE_STATE: Dict[str, Any] = {
     "max_bytes": None,
     "has_cart_client": False,
     "pack_video_frame": None,
+    "parse_weight_serial_line": None,
 }
 _CONTROLLER: Optional["_RelayController"] = None
 
@@ -132,6 +137,10 @@ def load_bundle(bundle_dir: str) -> str:
         _BUNDLE_STATE["max_bytes"] = int(max_bytes)
         _BUNDLE_STATE["has_cart_client"] = has_cart_client
         _BUNDLE_STATE["pack_video_frame"] = pack_fn
+        parse_weight_fn = getattr(protocol_mod, "parse_weight_serial_line", None)
+        _BUNDLE_STATE["parse_weight_serial_line"] = (
+            parse_weight_fn if callable(parse_weight_fn) else None
+        )
 
         return json.dumps(
             {
@@ -190,6 +199,281 @@ def normalize_colab_ws_url(raw_url: str) -> str:
     )
 
 
+def _coerce_optional_bool(val: Any) -> Optional[bool]:
+    """Normalize booleans, 0/1 ints, and common ESP state tokens."""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        if not math.isfinite(float(val)):
+            return None
+        return float(val) != 0.0
+    if isinstance(val, str):
+        tok = val.strip().lower()
+        if tok in _ESP_TRUE_WORDS:
+            return True
+        if tok in _ESP_FALSE_WORDS:
+            return False
+    return None
+
+
+def _coerce_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _parse_weight_line_fallback(text: str) -> Optional[Tuple[str, Any]]:
+    """Parse ``G:123.4``, ``RAW:4567``, or bare numbers when protocol parser is absent."""
+    parse_fn = _BUNDLE_STATE.get("parse_weight_serial_line")
+    if callable(parse_fn):
+        parsed = parse_fn(text)
+        if parsed is not None:
+            return parsed
+
+    upper = text.upper()
+    if upper.startswith("RAW:"):
+        num = _coerce_finite_float(text[4:].strip())
+        return ("raw", int(round(num))) if num is not None else None
+    if upper.startswith("HX711:"):
+        num = _coerce_finite_float(text[6:].strip())
+        return ("raw", int(round(num))) if num is not None else None
+    if upper.startswith("G:"):
+        num = _coerce_finite_float(text[2:].strip())
+        return ("grams", num) if num is not None else None
+    if upper.startswith("W:"):
+        num = _coerce_finite_float(text[2:].strip())
+        return ("grams", num) if num is not None else None
+    if upper.startswith("WEIGHT:"):
+        num = _coerce_finite_float(text[7:].strip())
+        return ("grams", num) if num is not None else None
+
+    try:
+        if "." in text or "e" in text.lower():
+            num = _coerce_finite_float(text)
+            return ("grams", num) if num is not None else None
+        return ("raw", int(text))
+    except ValueError:
+        return None
+
+
+def _resolve_esp_timestamp(ts: Any = None) -> float:
+    if ts is not None and not isinstance(ts, bool):
+        try:
+            val = float(ts)
+            if math.isfinite(val) and val >= 0.0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return time.monotonic()
+
+
+def _parse_esp_signal_dict(raw_line: str, ts: Any = None) -> Optional[Dict[str, Any]]:
+    """Parse an ESP Wi-Fi/BT line or JSON packet into a normalized signal dict.
+
+    Supports:
+    - JSON objects: ``{"grams": 250.4, "imu_stationary": true, "hands_present": false, "barcode": "..."}``
+    - Prefixed text: ``G:250.4``, ``W:250.4``, ``RAW:84210``, ``BARCODE:12345``, ``IMU:1``, ``HANDS:0``, ``TARE``
+    - Comma/semicolon key-value telemetry: ``grams=250.4,imu=1,hands=0``
+    - Bare numbers: ``250.4`` (grams) or ``84210`` (raw ADC)
+    """
+    if not isinstance(raw_line, str):
+        return None
+    text = raw_line.replace("\x00", "").strip()
+    if not text:
+        return None
+
+    eff_ts = _resolve_esp_timestamp(ts)
+    result: Dict[str, Any] = {
+        "ok": True,
+        "ts": eff_ts,
+        "raw_line": text,
+        "weight": None,
+        "barcode": None,
+        "imu_stationary": None,
+        "hands_present": None,
+        "tare": False,
+        "battery_mv": None,
+        "battery_pct": None,
+        "device_id": None,
+    }
+
+    if text.startswith("{") and text.endswith("}"):
+        try:
+            obj = json.loads(text)
+        except Exception as exc:
+            return {"ok": False, "error": f"Invalid ESP JSON: {exc}", "raw_line": text}
+        if not isinstance(obj, dict):
+            return {"ok": False, "error": "ESP JSON payload must be an object.", "raw_line": text}
+
+        grams = None
+        for key in ("grams", "weight_g", "weight"):
+            if key in obj and obj[key] is not None:
+                grams = _coerce_finite_float(obj[key])
+                if grams is not None:
+                    break
+        raw_adc = None
+        for key in ("raw", "hx711_raw", "adc"):
+            if key in obj and obj[key] is not None:
+                raw_adc = _coerce_finite_float(obj[key])
+                if raw_adc is not None:
+                    break
+
+        if grams is not None:
+            result["weight"] = {"ts": eff_ts, "grams": grams, "kind": "grams", "value": grams}
+        elif raw_adc is not None:
+            raw_int = int(round(raw_adc))
+            result["weight"] = {"ts": eff_ts, "raw": raw_int, "kind": "raw", "value": raw_int}
+
+        for key in ("imu_stationary", "imu", "stationary"):
+            if key in obj and obj[key] is not None:
+                parsed_bool = _coerce_optional_bool(obj[key])
+                if parsed_bool is not None:
+                    result["imu_stationary"] = parsed_bool
+                    break
+        if result["imu_stationary"] is None and obj.get("motion") is not None:
+            moving = _coerce_optional_bool(obj.get("motion"))
+            if moving is not None:
+                result["imu_stationary"] = not moving
+
+        for key in ("hands_present", "hands", "ir_hand", "hand"):
+            if key in obj and obj[key] is not None:
+                parsed_bool = _coerce_optional_bool(obj[key])
+                if parsed_bool is not None:
+                    result["hands_present"] = parsed_bool
+                    break
+
+        for key in ("barcode", "code", "ean"):
+            raw_bc = obj.get(key)
+            if raw_bc is not None and str(raw_bc).strip():
+                result["barcode"] = str(raw_bc).strip()
+                break
+
+        tare_flag = _coerce_optional_bool(obj.get("tare"))
+        if tare_flag is True or str(obj.get("type", "")).strip().lower() == "tare":
+            result["tare"] = True
+
+        bat_mv = _coerce_finite_float(obj.get("battery_mv", obj.get("vbat_mv")))
+        if bat_mv is not None:
+            result["battery_mv"] = int(round(bat_mv))
+        bat_pct = _coerce_finite_float(obj.get("battery_pct", obj.get("battery")))
+        if bat_pct is not None:
+            result["battery_pct"] = max(0.0, min(100.0, bat_pct))
+
+        dev_id = obj.get("device_id") or obj.get("id")
+        if dev_id is not None and str(dev_id).strip():
+            result["device_id"] = str(dev_id).strip()
+
+        has_signal = any(
+            [
+                result["weight"] is not None,
+                result["barcode"] is not None,
+                result["imu_stationary"] is not None,
+                result["hands_present"] is not None,
+                result["tare"],
+                result["battery_mv"] is not None,
+                result["battery_pct"] is not None,
+            ]
+        )
+        if not has_signal:
+            return {"ok": False, "error": "ESP JSON contains no recognized telemetry fields.", "raw_line": text}
+        return result
+
+    # Tokenized CSV / semicolon / single prefixed token parsing
+    tokens = [tok.strip() for tok in re.split(r"[,;]+", text) if tok.strip()]
+    recognized = False
+    for tok in tokens:
+        upper = tok.upper()
+        if upper in {"TARE", "TARE:1", "TARE=1", "TARE:TRUE", "TARE=TRUE"}:
+            result["tare"] = True
+            recognized = True
+            continue
+
+        if "=" in tok and ":" not in tok:
+            k, v = tok.split("=", 1)
+        elif ":" in tok:
+            k, v = tok.split(":", 1)
+        else:
+            k, v = "", tok
+
+        k_low = k.strip().lower()
+        v_clean = v.strip()
+        if k_low in {"g", "w", "weight", "weight_g", "grams"}:
+            num = _coerce_finite_float(v_clean)
+            if num is not None:
+                result["weight"] = {"ts": eff_ts, "grams": num, "kind": "grams", "value": num}
+                recognized = True
+                continue
+        elif k_low in {"raw", "hx711", "hx711_raw", "adc"}:
+            num = _coerce_finite_float(v_clean)
+            if num is not None:
+                raw_int = int(round(num))
+                result["weight"] = {"ts": eff_ts, "raw": raw_int, "kind": "raw", "value": raw_int}
+                recognized = True
+                continue
+        elif k_low in {"b", "bc", "barcode", "code", "ean"}:
+            if v_clean:
+                result["barcode"] = v_clean
+                recognized = True
+                continue
+        elif k_low in {"imu", "imu_stationary", "stationary"}:
+            flag = _coerce_optional_bool(v_clean)
+            if flag is not None:
+                result["imu_stationary"] = flag
+                recognized = True
+                continue
+        elif k_low in {"motion", "moving"}:
+            flag = _coerce_optional_bool(v_clean)
+            if flag is not None:
+                result["imu_stationary"] = not flag
+                recognized = True
+                continue
+        elif k_low in {"hands", "hands_present", "hand", "ir_hand"}:
+            flag = _coerce_optional_bool(v_clean)
+            if flag is not None:
+                result["hands_present"] = flag
+                recognized = True
+                continue
+        elif k_low in {"bat", "battery", "battery_pct"}:
+            num = _coerce_finite_float(v_clean)
+            if num is not None:
+                result["battery_pct"] = max(0.0, min(100.0, num))
+                recognized = True
+                continue
+        elif k_low in {"vbat", "battery_mv", "vbat_mv"}:
+            num = _coerce_finite_float(v_clean)
+            if num is not None:
+                result["battery_mv"] = int(round(num))
+                recognized = True
+                continue
+        elif not k_low:
+            parsed_w = _parse_weight_line_fallback(v_clean)
+            if parsed_w is not None:
+                kind, val = parsed_w
+                if kind == "raw":
+                    result["weight"] = {"ts": eff_ts, "raw": int(val), "kind": "raw", "value": int(val)}
+                else:
+                    result["weight"] = {"ts": eff_ts, "grams": float(val), "kind": "grams", "value": float(val)}
+                recognized = True
+
+    if not recognized:
+        return {"ok": False, "error": f"Unrecognized ESP signal: {text!r}", "raw_line": text}
+    return result
+
+
+def parse_esp_signal(raw_line: str, ts: Optional[float] = None) -> str:
+    """Parse an ESP Wi-Fi/BT telemetry string into JSON (``""`` if blank)."""
+    parsed = _parse_esp_signal_dict(raw_line, ts=ts)
+    if parsed is None:
+        return ""
+    return json.dumps(parsed, ensure_ascii=False)
+
+
 def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
     """Parse a 1-line command into a structured action dict, or ``None`` if blank."""
     if not isinstance(line, str):
@@ -224,6 +508,37 @@ def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
             }
         return {"action": "error", "message": "Missing barcode value after 'barcode'."}
 
+    if (
+        lower.startswith("w ")
+        or lower.startswith("w\t")
+        or lower.startswith("g ")
+        or lower.startswith("g\t")
+    ):
+        arg = text[2:].strip()
+        if not arg:
+            return {"action": "error", "message": "Missing weight value after 'w'."}
+        esp_input = arg if (":" in arg or arg.startswith("{")) else f"G:{arg}"
+        parsed_esp = _parse_esp_signal_dict(esp_input)
+        if parsed_esp and parsed_esp.get("ok"):
+            return {"action": "esp_signal", "raw_line": esp_input, "parsed": parsed_esp}
+        return {"action": "error", "message": f"Invalid weight value: {arg!r}"}
+
+    if lower.startswith("raw ") or lower.startswith("raw\t"):
+        arg = text[4:].strip()
+        if not arg:
+            return {"action": "error", "message": "Missing raw integer after 'raw'."}
+        parsed_esp = _parse_esp_signal_dict(f"RAW:{arg}")
+        if parsed_esp and parsed_esp.get("ok") and parsed_esp.get("weight"):
+            return {"action": "esp_signal", "raw_line": f"RAW:{arg}", "parsed": parsed_esp}
+        return {"action": "error", "message": f"Invalid raw integer: {arg!r}"}
+
+    if lower.startswith("g:") or lower.startswith("raw:") or (text.startswith("{") and text.endswith("}")):
+        parsed_esp = _parse_esp_signal_dict(text)
+        if parsed_esp and parsed_esp.get("ok"):
+            return {"action": "esp_signal", "raw_line": text, "parsed": parsed_esp}
+        err_msg = (parsed_esp or {}).get("error") or f"Invalid telemetry: {text!r}"
+        return {"action": "error", "message": str(err_msg)}
+
     if text.isascii() and text.isdigit() and len(text) >= 4:
         return {
             "action": "cmd",
@@ -232,7 +547,7 @@ def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
 
     return {
         "action": "error",
-        "message": f"Unknown command: {text!r}. Use 'b <code>', 4+ digit barcode, 'r', 'f', or 'q'.",
+        "message": f"Unknown command: {text!r}. Use 'b <code>', 'w <grams>', 'r', 'f', or 'q'.",
     }
 
 
@@ -290,9 +605,11 @@ class _RelayController:
         fps: float = _MAX_CLIENT_FPS,
         ack_timeout_s: float = _DEFAULT_ACK_TIMEOUT_S,
         max_backoff_s: float = _DEFAULT_MAX_BACKOFF_S,
+        esp_ws_url: Optional[str] = None,
     ) -> None:
         self.ws_url = ws_url
         self.safe_url = _redact_ws_url(ws_url)
+        self.esp_ws_url = esp_ws_url.strip() if isinstance(esp_ws_url, str) and esp_ws_url.strip() else None
         self._pack_fn = pack_fn
         self._max_bytes = int(max_bytes)
         self._fps = min(_MAX_CLIENT_FPS, max(0.5, float(fps)))
@@ -310,9 +627,26 @@ class _RelayController:
         self._last_send_ts: float = 0.0
         self._stop_reason: str = "stopped"
 
+        self._esp_lock = threading.Lock()
+        self._esp_samples: Deque[Dict[str, Any]] = collections.deque(
+            maxlen=_ESP_WEIGHT_DEQUE_MAXLEN
+        )
+        self._esp_state: Dict[str, Any] = {
+            "imu_stationary": None,
+            "hands_present": None,
+            "last_grams": None,
+            "last_raw": None,
+            "battery_mv": None,
+            "battery_pct": None,
+            "samples_queued": 0,
+            "samples_sent": 0,
+            "last_telemetry_emit_ts": 0.0,
+        }
+
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._async_stop_event: Optional[asyncio.Event] = None
         self._mailbox_event: Optional[asyncio.Event] = None
+        self._esp_flush_event: Optional[asyncio.Event] = None
         self._cmd_queue: Optional[asyncio.Queue] = None
         self._thread: Optional[threading.Thread] = None
         self._ack_timestamps: Deque[float] = collections.deque(maxlen=24)
@@ -462,6 +796,119 @@ class _RelayController:
             return True
         except RuntimeError:
             return False
+
+    def ingest_esp_dict(self, parsed: Dict[str, Any]) -> Dict[str, Any]:
+        """Queue normalized ESP telemetry into the weight/barcode pipeline."""
+        if self._stop_event.is_set():
+            return {"ok": False, "message": "Relay is stopping."}
+
+        now = time.monotonic()
+        weight_info = parsed.get("weight")
+        barcode = parsed.get("barcode")
+        tare = bool(parsed.get("tare"))
+
+        with self._esp_lock:
+            if parsed.get("imu_stationary") is not None:
+                self._esp_state["imu_stationary"] = bool(parsed["imu_stationary"])
+            if parsed.get("hands_present") is not None:
+                self._esp_state["hands_present"] = bool(parsed["hands_present"])
+            if parsed.get("battery_mv") is not None:
+                self._esp_state["battery_mv"] = int(parsed["battery_mv"])
+            if parsed.get("battery_pct") is not None:
+                self._esp_state["battery_pct"] = float(parsed["battery_pct"])
+
+            eff_imu = self._esp_state["imu_stationary"]
+            eff_hands = self._esp_state["hands_present"]
+
+            queued_weight = False
+            if isinstance(weight_info, dict):
+                sample: Dict[str, Any] = {"ts": float(parsed["ts"])}
+                if "grams" in weight_info:
+                    sample["grams"] = float(weight_info["grams"])
+                    self._esp_state["last_grams"] = sample["grams"]
+                elif "raw" in weight_info:
+                    sample["raw"] = int(weight_info["raw"])
+                    self._esp_state["last_raw"] = sample["raw"]
+                if eff_imu is not None:
+                    sample["imu_stationary"] = eff_imu
+                if eff_hands is not None:
+                    sample["hands_present"] = eff_hands
+                self._esp_samples.append(sample)
+                self._esp_state["samples_queued"] += 1
+                queued_weight = True
+
+            last_emit = float(self._esp_state["last_telemetry_emit_ts"])
+            should_emit = (now - last_emit) >= 0.25 or tare or bool(barcode) or (
+                self._esp_state["samples_queued"] == 1 and queued_weight
+            )
+            if should_emit:
+                self._esp_state["last_telemetry_emit_ts"] = now
+            snap = dict(self._esp_state)
+
+        if queued_weight:
+            loop = self._loop
+            flush_ev = self._esp_flush_event
+            if loop is not None and flush_ev is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(flush_ev.set)
+                except RuntimeError:
+                    pass
+
+        queued_barcode = False
+        if barcode:
+            queued_barcode = self.enqueue_payload(
+                {"type": "barcode", "code": str(barcode), "ts": float(parsed["ts"])}
+            )
+
+        if should_emit:
+            parts = []
+            if snap["last_grams"] is not None:
+                parts.append(f"{snap['last_grams']:.1f}g")
+            elif snap["last_raw"] is not None:
+                parts.append(f"raw:{snap['last_raw']}")
+            if snap["imu_stationary"] is True:
+                parts.append("Still")
+            elif snap["imu_stationary"] is False:
+                parts.append("Moving")
+            if snap["hands_present"] is True:
+                parts.append("Hands")
+            if snap["battery_pct"] is not None:
+                parts.append(f"{snap['battery_pct']:.0f}%")
+            elif snap["battery_mv"] is not None:
+                parts.append(f"{snap['battery_mv']}mV")
+            summary = " | ".join(parts) if parts else "Signal"
+            _enqueue_event(
+                {
+                    "type": "esp_telemetry",
+                    "grams": snap["last_grams"],
+                    "raw": snap["last_raw"],
+                    "imu_stationary": snap["imu_stationary"],
+                    "hands_present": snap["hands_present"],
+                    "battery_mv": snap["battery_mv"],
+                    "battery_pct": snap["battery_pct"],
+                    "barcode": barcode,
+                    "tare": tare,
+                    "summary": summary,
+                    "message": f"[ESP] Tare ({summary})" if tare else (
+                        f"[ESP] Barcode={barcode} ({summary})" if barcode else f"[ESP] {summary}"
+                    ),
+                    "log": bool(tare or barcode),
+                }
+            )
+
+        return {
+            "ok": True,
+            "queued_weight": queued_weight,
+            "queued_barcode": queued_barcode,
+            "parsed": parsed,
+        }
+
+    def _drain_esp_samples(self, max_items: int = 1024) -> list[Dict[str, Any]]:
+        batch = []
+        with self._esp_lock:
+            while self._esp_samples and len(batch) < max_items:
+                batch.append(self._esp_samples.popleft())
+        return batch
 
     def _take_frame(self) -> Optional[Tuple[float, bytes]]:
         with self._mailbox_lock:
@@ -628,19 +1075,89 @@ class _RelayController:
                 pass
             loop.close()
 
+    async def _esp_ws_reader_loop(
+        self,
+        esp_ws_url: str,
+        async_stop_event: asyncio.Event,
+    ) -> None:
+        """Connect to an ESP Wi-Fi WebSocket endpoint with non-fatal reconnect backoff."""
+        backoff_s = 1.0
+        while not self._stop_event.is_set() and not async_stop_event.is_set():
+            try:
+                _enqueue_event(
+                    {
+                        "type": "esp_status",
+                        "state": "connecting",
+                        "message": f"[ESP] Connecting Wi-Fi WS {esp_ws_url} ...",
+                    }
+                )
+                async with websockets.connect(
+                    esp_ws_url,
+                    ping_interval=15.0,
+                    ping_timeout=15.0,
+                ) as esp_ws:
+                    backoff_s = 1.0
+                    _enqueue_event(
+                        {
+                            "type": "esp_status",
+                            "state": "connected",
+                            "message": f"[ESP] Wi-Fi WS connected ({esp_ws_url})",
+                        }
+                    )
+                    async for raw in esp_ws:
+                        if self._stop_event.is_set() or async_stop_event.is_set():
+                            break
+                        text = (
+                            raw.decode("utf-8", errors="replace")
+                            if isinstance(raw, (bytes, bytearray))
+                            else str(raw)
+                        )
+                        for line in text.splitlines():
+                            parsed = _parse_esp_signal_dict(line)
+                            if parsed and parsed.get("ok"):
+                                self.ingest_esp_dict(parsed)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                if self._stop_event.is_set() or async_stop_event.is_set():
+                    break
+                _enqueue_event(
+                    {
+                        "type": "esp_status",
+                        "state": "reconnecting",
+                        "error": str(exc),
+                        "message": f"[ESP] Wi-Fi WS waiting ({exc}); retry in {backoff_s:.0f}s",
+                    }
+                )
+                try:
+                    await asyncio.wait_for(async_stop_event.wait(), timeout=backoff_s)
+                except asyncio.TimeoutError:
+                    pass
+                backoff_s = min(5.0, backoff_s * 1.5)
+
     async def _async_main(self) -> None:
         async_stop_event = asyncio.Event()
         mailbox_event = asyncio.Event()
+        esp_flush_event = asyncio.Event()
         cmd_queue: asyncio.Queue = asyncio.Queue()
 
         self._async_stop_event = async_stop_event
         self._mailbox_event = mailbox_event
+        self._esp_flush_event = esp_flush_event
         self._cmd_queue = cmd_queue
         if self._stop_event.is_set():
             async_stop_event.set()
         if self._latest_frame is not None:
             mailbox_event.set()
+        if self._esp_samples:
+            esp_flush_event.set()
         self._ready_event.set()
+
+        esp_ws_task: Optional[asyncio.Task] = None
+        if self.esp_ws_url:
+            esp_ws_task = asyncio.create_task(
+                self._esp_ws_reader_loop(self.esp_ws_url, async_stop_event)
+            )
 
         backoff_s = 1.0
         try:
@@ -753,10 +1270,31 @@ class _RelayController:
                                 async with ws_send_lock:
                                     await ws.send(json.dumps(cmd))
 
+                        async def _esp_flush_loop() -> None:
+                            while not self._stop_event.is_set():
+                                batch = self._drain_esp_samples()
+                                if batch:
+                                    async with ws_send_lock:
+                                        await ws.send(
+                                            json.dumps({"type": "weight_batch", "samples": batch})
+                                        )
+                                    with self._esp_lock:
+                                        self._esp_state["samples_sent"] += len(batch)
+                                        if self._esp_samples:
+                                            continue
+                                try:
+                                    await asyncio.wait_for(
+                                        esp_flush_event.wait(), timeout=_WEIGHT_FLUSH_INTERVAL_S
+                                    )
+                                except asyncio.TimeoutError:
+                                    pass
+                                esp_flush_event.clear()
+
                         tasks = [
                             asyncio.create_task(_recv_loop()),
                             asyncio.create_task(_video_send_loop()),
                             asyncio.create_task(_cmd_send_loop()),
+                            asyncio.create_task(_esp_flush_loop()),
                         ]
                         stop_waiter = asyncio.create_task(async_stop_event.wait())
                         try:
@@ -799,6 +1337,12 @@ class _RelayController:
                         pass
                     backoff_s = min(self._max_backoff_s, backoff_s * 2.0)
         finally:
+            if esp_ws_task is not None:
+                esp_ws_task.cancel()
+                try:
+                    await asyncio.gather(esp_ws_task, return_exceptions=True)
+                except Exception:
+                    pass
             self._stop_event.set()
             with self._mailbox_lock:
                 self._ws_connected = False
@@ -814,6 +1358,7 @@ class _RelayController:
 def start_relay(
     ws_url: str,
     bundle_dir: str,
+    esp_ws_url: Optional[str] = None,
     *,
     fps: float = _MAX_CLIENT_FPS,
     ack_timeout_s: float = _DEFAULT_ACK_TIMEOUT_S,
@@ -841,6 +1386,7 @@ def start_relay(
         fps=fps,
         ack_timeout_s=ack_timeout_s,
         max_backoff_s=max_backoff_s,
+        esp_ws_url=esp_ws_url,
     )
     with _STATE_LOCK:
         global _CONTROLLER
@@ -875,6 +1421,30 @@ def push_frame(ts: float, cam1_jpg: Any, cam2_jpg: Any = None) -> bool:
     return controller.push_frame(ts, cam1_jpg, cam2_jpg)
 
 
+def ingest_esp_signal(raw_line: str, ts: Optional[float] = None) -> str:
+    """Parse and enqueue an ESP Wi-Fi/BT signal (weight, IMU, hands, barcode) to the relay."""
+    parsed = _parse_esp_signal_dict(raw_line, ts=ts)
+    if parsed is None:
+        return json.dumps({"ok": False, "action": "noop", "message": "Empty ESP signal."})
+    if not parsed.get("ok"):
+        return json.dumps(parsed, ensure_ascii=False)
+
+    controller = _CONTROLLER
+    if controller is None:
+        return json.dumps(
+            {
+                "ok": False,
+                "action": "esp_signal",
+                "parsed": parsed,
+                "message": "Relay is not running.",
+            },
+            ensure_ascii=False,
+        )
+
+    res = controller.ingest_esp_dict(parsed)
+    return json.dumps(res, ensure_ascii=False)
+
+
 def send_command(line: str) -> str:
     """Parse a 1-line command, dispatch to the relay if running, and return JSON status."""
     parsed = _parse_command_dict(line)
@@ -891,6 +1461,20 @@ def send_command(line: str) -> str:
             return json.dumps({"ok": False, "action": "quit", "message": "Relay is not running."})
         accepted = controller.request_quit()
         return json.dumps({"ok": accepted, "action": "quit"})
+
+    if action == "esp_signal":
+        if controller is None:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "action": "esp_signal",
+                    "parsed": parsed["parsed"],
+                    "message": "Relay is not running.",
+                },
+                ensure_ascii=False,
+            )
+        res = controller.ingest_esp_dict(parsed["parsed"])
+        return json.dumps({"ok": bool(res.get("ok")), "action": "esp_signal", **res}, ensure_ascii=False)
 
     payload = parsed["payload"]
     if controller is None:
@@ -923,10 +1507,12 @@ def next_event_batch(wait_s: float = 0.15) -> str:
 
 __all__ = [
     "can_accept_frame",
+    "ingest_esp_signal",
     "load_bundle",
     "next_event_batch",
     "normalize_colab_ws_url",
     "parse_command",
+    "parse_esp_signal",
     "push_frame",
     "send_command",
     "start_relay",

@@ -7,16 +7,36 @@ data class StartValidationResult(
     val errorMessage: String? = null
 )
 
+enum class EspTransportMode {
+    NONE,
+    UDP,
+    TCP,
+    HTTP,
+    WEBSOCKET,
+    BLUETOOTH_CLASSIC,
+    BLUETOOTH_BLE
+}
+
+data class EspEndpointSpec(
+    val mode: EspTransportMode,
+    val normalizedUrl: String,
+    val host: String = "",
+    val port: Int = 0,
+    val btAddress: String = ""
+)
+
 /**
  * Pure-JVM Kotlin configuration, URL, and command helpers testable directly via JUnit4
  * without Robolectric or Android framework dependencies.
  */
 object RelayConfig {
     const val DEFAULT_RTMP_URL = "rtmp://127.0.0.1:1935/live"
+    const val DEFAULT_ESP_UDP_URL = "udp://8888"
 
     private val ALLOWED_COLAB_SCHEMES = setOf("https", "http", "wss", "ws")
     private val ALLOWED_STREAM_SCHEMES = setOf("rtmp", "rtmps", "http", "https", "file")
     private val SCHEME_PREFIX_REGEX = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://.*")
+    private val BT_MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
 
     /**
      * Normalizes `https://host/?token=abc`, `http://host/?token=abc`, `wss://host/ws/cart?token=abc`,
@@ -113,6 +133,121 @@ object RelayConfig {
     fun isValidStreamUrl(rawUrl: String): Boolean = validateRtmpUrl(rawUrl)
 
     /**
+     * Parses and validates an optional ESP32 telemetry endpoint:
+     * - Blank / null -> `EspTransportMode.NONE`
+     * - `udp://8888` or `udp://0.0.0.0:8888`
+     * - `tcp://192.168.4.1:81` or bare `192.168.4.1:81`
+     * - `http://192.168.4.1/telemetry` / `https://...`
+     * - `ws://192.168.4.1:81` / `wss://...`
+     * - `bt://AA:BB:CC:DD:EE:FF` or bare MAC `AA:BB:CC:DD:EE:FF`
+     * - `ble://AA:BB:CC:DD:EE:FF`
+     *
+     * Returns `null` if invalid.
+     */
+    fun parseEspEndpoint(rawEndpoint: String?): EspEndpointSpec? {
+        val trimmed = rawEndpoint?.trim().orEmpty()
+        if (trimmed.isEmpty()) {
+            return EspEndpointSpec(mode = EspTransportMode.NONE, normalizedUrl = "")
+        }
+        if (trimmed.any { it.isWhitespace() }) {
+            return null
+        }
+        if (BT_MAC_REGEX.matches(trimmed)) {
+            val mac = trimmed.uppercase()
+            return EspEndpointSpec(
+                mode = EspTransportMode.BLUETOOTH_CLASSIC,
+                normalizedUrl = "bt://$mac",
+                btAddress = mac
+            )
+        }
+
+        val schemeMatch = SCHEME_PREFIX_REGEX.matchEntire(trimmed)
+        val rawScheme = schemeMatch?.groupValues?.getOrNull(1)?.lowercase()
+        if (rawScheme == "bt" || rawScheme == "ble") {
+            val mac = trimmed.substring(rawScheme.length + 3).uppercase()
+            if (!BT_MAC_REGEX.matches(mac)) return null
+            val mode = if (rawScheme == "ble") {
+                EspTransportMode.BLUETOOTH_BLE
+            } else {
+                EspTransportMode.BLUETOOTH_CLASSIC
+            }
+            return EspEndpointSpec(
+                mode = mode,
+                normalizedUrl = "$rawScheme://$mac",
+                btAddress = mac
+            )
+        }
+
+        val parseInput = if (rawScheme == null) "tcp://$trimmed" else trimmed
+        val uri = try {
+            URI(parseInput)
+        } catch (_: Exception) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase() ?: return null
+        val authority = uri.rawAuthority?.takeIf { it.isNotBlank() } ?: return null
+
+        return when (scheme) {
+            "udp" -> {
+                val port = when {
+                    authority.all { it in '0'..'9' } -> authority.toIntOrNull()
+                    uri.port in 1..65535 -> uri.port
+                    else -> null
+                } ?: return null
+                if (port !in 1..65535) return null
+                val host = if (authority.all { it in '0'..'9' }) {
+                    "0.0.0.0"
+                } else {
+                    uri.host?.takeIf { it.isNotBlank() } ?: "0.0.0.0"
+                }
+                EspEndpointSpec(
+                    mode = EspTransportMode.UDP,
+                    normalizedUrl = "udp://$host:$port",
+                    host = host,
+                    port = port
+                )
+            }
+            "tcp" -> {
+                val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+                val port = uri.port
+                if (port !in 1..65535) return null
+                EspEndpointSpec(
+                    mode = EspTransportMode.TCP,
+                    normalizedUrl = "tcp://$host:$port",
+                    host = host,
+                    port = port
+                )
+            }
+            "http", "https" -> {
+                val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+                val port = if (uri.port > 0) uri.port else if (scheme == "https") 443 else 80
+                val path = uri.rawPath.orEmpty().ifEmpty { "/" }
+                val query = uri.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+                val portSuffix = if (uri.port > 0) ":${uri.port}" else ""
+                EspEndpointSpec(
+                    mode = EspTransportMode.HTTP,
+                    normalizedUrl = "$scheme://$host$portSuffix$path$query",
+                    host = host,
+                    port = port
+                )
+            }
+            "ws", "wss" -> {
+                val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+                val port = if (uri.port > 0) uri.port else if (scheme == "wss") 443 else 80
+                EspEndpointSpec(
+                    mode = EspTransportMode.WEBSOCKET,
+                    normalizedUrl = trimmed,
+                    host = host,
+                    port = port
+                )
+            }
+            else -> null
+        }
+    }
+
+    fun isValidEspEndpoint(rawEndpoint: String?): Boolean = parseEspEndpoint(rawEndpoint) != null
+
+    /**
      * Formats a 1-line command bar entry into a concise human-readable summary string.
      * Returns `""` for blank input.
      */
@@ -132,6 +267,17 @@ object RelayConfig {
                 val code = trimmed.substring(8).trim()
                 if (code.isNotEmpty()) "Barcode: $code" else "Invalid command: missing barcode"
             }
+            lower.startsWith("w ") || lower.startsWith("w\t") ||
+                lower.startsWith("g ") || lower.startsWith("g\t") -> {
+                val v = trimmed.substring(2).trim()
+                if (v.isNotEmpty()) "ESP Weight: $v" else "Invalid command: missing weight"
+            }
+            lower.startsWith("raw ") || lower.startsWith("raw\t") -> {
+                val v = trimmed.substring(4).trim()
+                if (v.isNotEmpty()) "ESP Raw: $v" else "Invalid command: missing raw value"
+            }
+            lower.startsWith("g:") || lower.startsWith("raw:") -> "ESP Telemetry: $trimmed"
+            trimmed.startsWith("{") && trimmed.endsWith("}") -> "ESP JSON: $trimmed"
             trimmed.length >= 4 && trimmed.all { it in '0'..'9' } -> "Barcode: $trimmed"
             else -> "Invalid command: $trimmed"
         }
@@ -155,6 +301,29 @@ object RelayConfig {
             val code = trimmed.substring(8).trim()
             return if (code.isNotEmpty()) "b $code" else null
         }
+        if (lower.startsWith("w ") || lower.startsWith("w\t") ||
+            lower.startsWith("g ") || lower.startsWith("g\t")
+        ) {
+            val arg = trimmed.substring(2).trim()
+            if (arg.isEmpty()) return null
+            if (arg.startsWith("{") || arg.contains(":")) return "w $arg"
+            return if (arg.toDoubleOrNull()?.isFinite() == true) "w $arg" else null
+        }
+        if (lower.startsWith("raw ") || lower.startsWith("raw\t")) {
+            val arg = trimmed.substring(4).trim()
+            return if (arg.toLongOrNull() != null) "raw $arg" else null
+        }
+        if (lower.startsWith("g:")) {
+            val num = trimmed.substring(2).trim()
+            return if (num.toDoubleOrNull()?.isFinite() == true) "G:$num" else null
+        }
+        if (lower.startsWith("raw:")) {
+            val num = trimmed.substring(4).trim()
+            return if (num.toLongOrNull() != null) "RAW:$num" else null
+        }
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            return trimmed
+        }
         if (trimmed.length >= 4 && trimmed.all { it in '0'..'9' }) {
             return trimmed
         }
@@ -165,7 +334,8 @@ object RelayConfig {
         bundleLoaded: Boolean,
         colabUrl: String,
         rtmpUrl: String,
-        cam2Url: String? = null
+        cam2Url: String? = null,
+        espEndpoint: String? = null
     ): StartValidationResult {
         if (!bundleLoaded) {
             return StartValidationResult(
@@ -190,6 +360,13 @@ object RelayConfig {
             return StartValidationResult(
                 ok = false,
                 errorMessage = "Optional Cam 2 URL is invalid."
+            )
+        }
+        val esp = espEndpoint?.trim().orEmpty()
+        if (esp.isNotEmpty() && parseEspEndpoint(esp) == null) {
+            return StartValidationResult(
+                ok = false,
+                errorMessage = "ESP endpoint invalid. Use udp://8888, tcp://ip:port, http://ip/telemetry, ws://ip:port, bt://MAC, or ble://MAC."
             )
         }
         return StartValidationResult(ok = true)

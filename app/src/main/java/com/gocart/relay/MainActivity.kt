@@ -1,6 +1,8 @@
 package com.gocart.relay
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -17,6 +19,7 @@ import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -35,6 +38,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: SharedPreferences
     private var cam2Visible = false
+    private var espVisible = false
+    private var pendingBtAction: (() -> Unit)? = null
     private var lastRenderedLogs: List<String>? = null
 
     private val zipPickerLauncher = registerForActivityResult(
@@ -50,6 +55,21 @@ class MainActivity : AppCompatActivity() {
     ) { granted ->
         if (!granted) {
             RelayStateRepository.appendLog("[Perm] POST_NOTIFICATIONS denied; foreground alert hidden.")
+        }
+    }
+
+    private val bluetoothPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allGranted = results.values.all { it }
+        val action = pendingBtAction
+        pendingBtAction = null
+        if (allGranted) {
+            action?.invoke()
+        } else {
+            val msg = "Bluetooth permission is needed to connect ESP via BT/BLE."
+            RelayStateRepository.appendLog("[Perm] $msg")
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -97,13 +117,18 @@ class MainActivity : AppCompatActivity() {
         val savedRtmp = prefs.getString(KEY_RTMP_URL, RelayConfig.DEFAULT_RTMP_URL).orEmpty()
             .ifBlank { RelayConfig.DEFAULT_RTMP_URL }
         val savedCam2 = prefs.getString(KEY_CAM2_URL, "").orEmpty()
+        val savedEsp = prefs.getString(KEY_ESP_URL, "").orEmpty()
 
         binding.etColabUrl.setText(savedColab)
         binding.etRtmpUrl.setText(savedRtmp)
         binding.etCam2Url.setText(savedCam2)
+        binding.etEspEndpoint.setText(savedEsp)
 
         if (savedCam2.isNotBlank()) {
             setCam2Visible(true)
+        }
+        if (savedEsp.isNotBlank()) {
+            setEspVisible(true)
         }
     }
 
@@ -128,9 +153,18 @@ class MainActivity : AppCompatActivity() {
         binding.etCam2Url.addTextChangedListener(SimpleTextWatcher { value ->
             prefs.edit().putString(KEY_CAM2_URL, value.trim()).apply()
         })
+        binding.etEspEndpoint.addTextChangedListener(SimpleTextWatcher { value ->
+            prefs.edit().putString(KEY_ESP_URL, value.trim()).apply()
+        })
 
         binding.tvToggleCam2.setOnClickListener {
             setCam2Visible(!cam2Visible)
+        }
+        binding.tvToggleEsp.setOnClickListener {
+            setEspVisible(!espVisible)
+        }
+        binding.btnPickEsp.setOnClickListener {
+            showEspPickerDialog()
         }
 
         binding.btnUploadZip.setOnClickListener {
@@ -178,6 +212,102 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    private fun setEspVisible(visible: Boolean) {
+        espVisible = visible
+        binding.llEspConfig.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.tvToggleEsp.setText(
+            if (visible) R.string.toggle_esp_hide else R.string.toggle_esp_show
+        )
+    }
+
+    private fun ensureBluetoothPermissions(onGranted: () -> Unit) {
+        if (EspTransportManager.hasBluetoothConnectPermission(this)) {
+            onGranted()
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            pendingBtAction = onGranted
+            bluetoothPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.BLUETOOTH_CONNECT,
+                    Manifest.permission.BLUETOOTH_SCAN
+                )
+            )
+        } else {
+            onGranted()
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun showEspPickerDialog() {
+        val labels = mutableListOf(
+            "Wi-Fi UDP Listen (${RelayConfig.DEFAULT_ESP_UDP_URL})",
+            "Wi-Fi TCP Stream (tcp://192.168.4.1:81)",
+            "Wi-Fi HTTP Poll (http://192.168.4.1/telemetry)",
+            "Wi-Fi WebSocket (ws://192.168.4.1:81)"
+        )
+        val values = mutableListOf(
+            RelayConfig.DEFAULT_ESP_UDP_URL,
+            "tcp://192.168.4.1:81",
+            "http://192.168.4.1/telemetry",
+            "ws://192.168.4.1:81"
+        )
+
+        val btGranted = EspTransportManager.hasBluetoothConnectPermission(this)
+        val btAdapter = EspTransportManager.getBluetoothAdapter(this)
+        var btPermPromptIdx = -1
+
+        if (!btGranted) {
+            btPermPromptIdx = labels.size
+            labels.add("Bluetooth: Grant permission to list paired ESP devices...")
+            values.add("")
+        } else if (btAdapter != null) {
+            val bonded = try {
+                btAdapter.bondedDevices.orEmpty().sortedBy { it.name ?: it.address }
+            } catch (_: SecurityException) {
+                emptySet<BluetoothDevice>()
+            }
+            for (dev in bonded) {
+                val addr = dev.address ?: continue
+                val devName = dev.name?.takeIf { it.isNotBlank() } ?: "BT Device"
+                when (dev.type) {
+                    BluetoothDevice.DEVICE_TYPE_LE -> {
+                        labels.add("BLE: $devName ($addr)")
+                        values.add("ble://$addr")
+                    }
+                    BluetoothDevice.DEVICE_TYPE_DUAL -> {
+                        labels.add("BLE (Dual): $devName ($addr)")
+                        values.add("ble://$addr")
+                        labels.add("BT Classic (Dual): $devName ($addr)")
+                        values.add("bt://$addr")
+                    }
+                    else -> {
+                        labels.add("BT Classic: $devName ($addr)")
+                        values.add("bt://$addr")
+                    }
+                }
+            }
+        }
+
+        val clearIdx = labels.size
+        labels.add("Disable ESP Sensor (Clear)")
+        values.add("")
+
+        AlertDialog.Builder(this)
+            .setTitle("Select ESP Telemetry Source")
+            .setItems(labels.toTypedArray()) { _, which ->
+                if (which == btPermPromptIdx) {
+                    ensureBluetoothPermissions { showEspPickerDialog() }
+                    return@setItems
+                }
+                val chosen = if (which == clearIdx) "" else values[which]
+                binding.etEspEndpoint.setText(chosen)
+                prefs.edit().putString(KEY_ESP_URL, chosen).apply()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     private fun importMobileZip(uri: Uri) {
         binding.btnUploadZip.isEnabled = false
         RelayStateRepository.appendLog("[Zip] Importing mobile_part.zip...")
@@ -203,14 +333,16 @@ class MainActivity : AppCompatActivity() {
         val rtmpUrl = binding.etRtmpUrl.text?.toString().orEmpty().trim()
             .ifEmpty { RelayConfig.DEFAULT_RTMP_URL }
         val cam2Url = binding.etCam2Url.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+        val espEndpoint = binding.etEspEndpoint.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }
 
         prefs.edit()
             .putString(KEY_COLAB_URL, colabUrl)
             .putString(KEY_RTMP_URL, rtmpUrl)
             .putString(KEY_CAM2_URL, cam2Url.orEmpty())
+            .putString(KEY_ESP_URL, espEndpoint.orEmpty())
             .apply()
 
-        val check = RelayConfig.validateStart(bundleLoaded, colabUrl, rtmpUrl, cam2Url)
+        val check = RelayConfig.validateStart(bundleLoaded, colabUrl, rtmpUrl, cam2Url, espEndpoint)
         if (!check.ok) {
             val msg = check.errorMessage ?: "Invalid relay configuration."
             RelayStateRepository.appendLog("[Error] $msg")
@@ -218,21 +350,34 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val bundleDir = MobileZipManager.getBundleDir(this).absolutePath
-        RelayForegroundService.startRelay(
-            context = this,
-            colabUrl = colabUrl,
-            rtmpUrl = rtmpUrl,
-            cam2Url = cam2Url,
-            bundleDir = bundleDir
-        )
+        val espSpec = RelayConfig.parseEspEndpoint(espEndpoint)
+        val launchRelay = {
+            val bundleDir = MobileZipManager.getBundleDir(this).absolutePath
+            RelayForegroundService.startRelay(
+                context = this,
+                colabUrl = colabUrl,
+                rtmpUrl = rtmpUrl,
+                cam2Url = cam2Url,
+                bundleDir = bundleDir,
+                espUrl = espEndpoint
+            )
+        }
+        if (espSpec != null && (
+                espSpec.mode == EspTransportMode.BLUETOOTH_CLASSIC ||
+                    espSpec.mode == EspTransportMode.BLUETOOTH_BLE
+                )
+        ) {
+            ensureBluetoothPermissions(launchRelay)
+        } else {
+            launchRelay()
+        }
     }
 
     private fun sendCommandFromInput() {
         val raw = binding.etCommand.text?.toString().orEmpty()
         val normalized = RelayConfig.normalizeCommandInput(raw)
         if (normalized == null) {
-            val hint = "Use: b <code>, 4+ digit barcode, r, f, or q"
+            val hint = "Use: b <code>, w <grams>, r, f, or q"
             RelayStateRepository.appendLog("[CLI] $hint")
             Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
             return
@@ -291,6 +436,15 @@ class MainActivity : AppCompatActivity() {
             binding.tvBundleStatus.setTextColor(COLOR_RED)
         }
 
+        binding.tvEspStatus.text = state.espStatusText
+        val espColor = when {
+            state.espStatusText.contains("Error", ignoreCase = true) -> COLOR_RED
+            state.espConnected -> COLOR_GREEN
+            state.espStatusText != "ESP: OFF" -> COLOR_WARN_AMBER_TEXT
+            else -> COLOR_MUTED_TEXT
+        }
+        binding.tvEspStatus.setTextColor(espColor)
+
         if (state.isRunning) {
             binding.btnStartStop.setText(R.string.btn_stop)
             binding.btnStartStop.backgroundTintList = ColorStateList.valueOf(COLOR_STOP_RED)
@@ -340,12 +494,15 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_COLAB_URL = "colab_url"
         private const val KEY_RTMP_URL = "rtmp_url"
         private const val KEY_CAM2_URL = "cam2_url"
+        private const val KEY_ESP_URL = "esp_url"
 
         private val COLOR_GREEN = Color.parseColor("#3FB950")
         private val COLOR_RED = Color.parseColor("#F85149")
         private val COLOR_START_GREEN = Color.parseColor("#238636")
         private val COLOR_STOP_RED = Color.parseColor("#DA3633")
         private val COLOR_WARN_AMBER = Color.parseColor("#9E6A03")
+        private val COLOR_WARN_AMBER_TEXT = Color.parseColor("#D29922")
+        private val COLOR_MUTED_TEXT = Color.parseColor("#8B949E")
         private val COLOR_SURFACE_PILL = Color.parseColor("#21262D")
         private val COLOR_DISABLED_GRAY = Color.parseColor("#30363D")
     }

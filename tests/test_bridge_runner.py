@@ -466,3 +466,114 @@ def test_ack_timeout_reopens_gate(tmp_path: Path) -> None:
     finally:
         bridge_runner.stop_relay()
         server.stop()
+
+
+def test_parse_esp_signal_formats() -> None:
+    p_json = json.loads(
+        bridge_runner.parse_esp_signal(
+            '{"grams": 330.5, "imu_stationary": true, "hands_present": false, "battery_mv": 3950}',
+            ts=12.25,
+        )
+    )
+    assert p_json["ok"] is True
+    assert p_json["ts"] == pytest.approx(12.25)
+    assert p_json["weight"]["grams"] == pytest.approx(330.5)
+    assert p_json["imu_stationary"] is True
+    assert p_json["hands_present"] is False
+    assert p_json["battery_mv"] == 3950
+
+    p_kv = json.loads(bridge_runner.parse_esp_signal("grams=125.0,imu=0,hands=1", ts=20.0))
+    assert p_kv["ok"] is True
+    assert p_kv["weight"]["grams"] == pytest.approx(125.0)
+    assert p_kv["imu_stationary"] is False
+    assert p_kv["hands_present"] is True
+
+    p_raw = json.loads(bridge_runner.parse_esp_signal("RAW:84210", ts=30.0))
+    assert p_raw["ok"] is True
+    assert p_raw["weight"]["raw"] == 84210
+
+    p_bc = json.loads(bridge_runner.parse_esp_signal("BARCODE:5449000000996", ts=31.0))
+    assert p_bc["ok"] is True
+    assert p_bc["barcode"] == "5449000000996"
+
+    p_bare_float = json.loads(bridge_runner.parse_esp_signal("249.8", ts=32.0))
+    assert p_bare_float["ok"] is True
+    assert p_bare_float["weight"]["grams"] == pytest.approx(249.8)
+
+    assert bridge_runner.parse_esp_signal("   ") == ""
+    bad = json.loads(bridge_runner.parse_esp_signal("{bad json"))
+    assert bad["ok"] is False
+
+
+def test_esp_telemetry_batches_and_ws_source(tmp_path: Path) -> None:
+    bundle_dir = _extract_mobile_zip(tmp_path / "bundle_esp")
+    colab_server = _LocalWsServer()
+    esp_server = _LocalWsServer()
+    esp_server.auto_ack = False
+    colab_port = colab_server.start()
+    esp_port = esp_server.start()
+
+    try:
+        started = bridge_runner.start_relay(
+            f"ws://127.0.0.1:{colab_port}/ws/cart?token=tok",
+            str(bundle_dir),
+            esp_ws_url=f"ws://127.0.0.1:{esp_port}/ws",
+        )
+        assert started is True
+
+        events = _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "ws_status" and e.get("state") == "connected" for e in evs
+            )
+            and any(e.get("type") == "esp_status" and e.get("state") == "connected" for e in evs)
+        )
+        assert any(e.get("type") == "esp_status" and e.get("state") == "connected" for e in events)
+
+        # Ingest direct telemetry + verify sticky IMU/hands state & batch delivery
+        res1 = json.loads(
+            bridge_runner.ingest_esp_signal(
+                '{"grams": 330.5, "imu_stationary": true, "hands_present": false}',
+                ts=100.0,
+            )
+        )
+        assert res1["ok"] is True and res1["queued_weight"] is True
+
+        res2 = json.loads(bridge_runner.ingest_esp_signal("G:331.0", ts=100.1))
+        assert res2["ok"] is True and res2["queued_weight"] is True
+
+        # Send weight and barcode from mock ESP32 WebSocket server
+        esp_server.send_json({"raw": 90123, "barcode": "5449000000996"})
+
+        # Also dispatch weight command via CLI command bar
+        cmd_res = json.loads(bridge_runner.send_command("w 500.25"))
+        assert cmd_res["ok"] is True
+
+        assert _wait_until(
+            lambda: sum(
+                len(json.loads(raw).get("samples", []))
+                for raw in colab_server.received_text
+                if json.loads(raw).get("type") == "weight_batch"
+            )
+            >= 4
+            and any(json.loads(raw).get("type") == "barcode" for raw in colab_server.received_text)
+        )
+
+        parsed_msgs = [json.loads(raw) for raw in colab_server.received_text]
+        all_samples = [
+            sample
+            for msg in parsed_msgs
+            if msg.get("type") == "weight_batch"
+            for sample in msg.get("samples", [])
+        ]
+        assert any(s.get("grams") == pytest.approx(330.5) and s.get("imu_stationary") is True for s in all_samples)
+        assert any(s.get("grams") == pytest.approx(331.0) and s.get("hands_present") is False for s in all_samples)
+        assert any(s.get("raw") == 90123 for s in all_samples)
+        assert any(s.get("grams") == pytest.approx(500.25) for s in all_samples)
+        assert any(
+            msg.get("type") == "barcode" and msg.get("code") == "5449000000996"
+            for msg in parsed_msgs
+        )
+    finally:
+        bridge_runner.stop_relay()
+        esp_server.stop()
+        colab_server.stop()

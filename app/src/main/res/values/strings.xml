@@ -12,9 +12,14 @@
     <string name="toggle_cam2_show">+ Optional Cam 2</string>
     <string name="toggle_cam2_hide">- Optional Cam 2</string>
     <string name="hint_cam2_url">Optional Cam 2 RTMP Link</string>
+    <string name="toggle_esp_show">+ Optional ESP (Wi-Fi / BT)</string>
+    <string name="toggle_esp_hide">- Optional ESP (Wi-Fi / BT)</string>
+    <string name="esp_status_off">ESP: OFF</string>
+    <string name="hint_esp_endpoint">udp://8888, tcp://192.168.4.1:81, bt://MAC, ble://MAC</string>
+    <string name="btn_esp_pick">Pick</string>
     <string name="btn_start">START</string>
     <string name="btn_stop">STOP</string>
-    <string name="hint_command">Cmd: b &lt;code&gt;, 5449000000996, r, f, q</string>
+    <string name="hint_command">Cmd: b &lt;code&gt;, w &lt;grams&gt;, r, f, q</string>
     <string name="btn_send">Send</string>
     <string name="btn_reset">Reset</string>
     <string name="logs_empty">Ready. Upload mobile_part.zip, paste Colab URL, tap START.</string>

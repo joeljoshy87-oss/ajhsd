@@ -43,6 +43,7 @@ class RelayForegroundService : Service() {
     private var bridgeModule: PyObject? = null
     private var eventPollingJob: Job? = null
     private var frameGrabber: RtmpFrameGrabber? = null
+    private var espManager: EspTransportManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotificationUpdateMs = 0L
     private var lastStreamLogMs = 0L
@@ -69,9 +70,10 @@ class RelayForegroundService : Service() {
                 val colabUrl = intent.getStringExtra(EXTRA_COLAB_URL).orEmpty().trim()
                 val rtmpUrl = intent.getStringExtra(EXTRA_RTMP_URL).orEmpty().trim()
                 val cam2Url = intent.getStringExtra(EXTRA_CAM2_URL)?.trim()?.takeIf { it.isNotEmpty() }
+                val espUrl = intent.getStringExtra(EXTRA_ESP_URL)?.trim()?.takeIf { it.isNotEmpty() }
                 val explicitBundle = intent.getStringExtra(EXTRA_BUNDLE_DIR)?.trim()?.takeIf { it.isNotEmpty() }
                 workerExecutor.execute {
-                    startRelayPipeline(colabUrl, rtmpUrl, cam2Url, explicitBundle)
+                    startRelayPipeline(colabUrl, rtmpUrl, cam2Url, espUrl, explicitBundle)
                 }
             }
 
@@ -109,6 +111,11 @@ class RelayForegroundService : Service() {
         eventPollingJob?.cancel()
         eventPollingJob = null
         try {
+            espManager?.stop()
+        } catch (_: Throwable) {
+        }
+        espManager = null
+        try {
             frameGrabber?.stop()
         } catch (_: Throwable) {
         }
@@ -128,6 +135,7 @@ class RelayForegroundService : Service() {
         colabUrl: String,
         rtmpUrl: String,
         cam2Url: String?,
+        espUrl: String?,
         explicitBundlePath: String?
     ) {
         stopRelayPipeline(finalStatus = RelayStatus.CONNECTING, logLine = null)
@@ -177,6 +185,14 @@ class RelayForegroundService : Service() {
 
             val normalizedWsUrl = bridge.callAttr("normalize_colab_ws_url", colabUrl).toString()
 
+            val espSpec = RelayConfig.parseEspEndpoint(espUrl)
+            val espWsUrl = if (espSpec?.mode == EspTransportMode.WEBSOCKET) espSpec.normalizedUrl else null
+            val initialEspText = if (espSpec != null && espSpec.mode != EspTransportMode.NONE) {
+                "ESP: Connecting"
+            } else {
+                "ESP: OFF"
+            }
+
             RelayStateRepository.update {
                 it.copy(
                     isRunning = true,
@@ -186,12 +202,14 @@ class RelayForegroundService : Service() {
                     bundleDir = bundleDir.absolutePath,
                     fps = 0.0,
                     inferMs = 0.0,
-                    droppedFrames = 0
+                    droppedFrames = 0,
+                    espConnected = false,
+                    espStatusText = initialEspText
                 )
             }
             updateNotification(force = true)
 
-            val started = bridge.callAttr("start_relay", normalizedWsUrl, bundleDir.absolutePath).toBoolean()
+            val started = bridge.callAttr("start_relay", normalizedWsUrl, bundleDir.absolutePath, espWsUrl).toBoolean()
             if (!started) {
                 error("bridge_runner.start_relay returned false")
             }
@@ -199,6 +217,45 @@ class RelayForegroundService : Service() {
             bridgeModule = bridge
             relayActive.set(true)
             startEventPollingLoop(bridge)
+
+            if (espSpec != null && espSpec.mode != EspTransportMode.NONE && espSpec.mode != EspTransportMode.WEBSOCKET) {
+                val mgr = EspTransportManager(
+                    context = applicationContext,
+                    endpoint = espSpec,
+                    onLine = { rawLine ->
+                        val mod = bridgeModule
+                        if (relayActive.get() && mod != null) {
+                            try {
+                                val tsSec = SystemClock.elapsedRealtime() / 1000.0
+                                mod.callAttr("ingest_esp_signal", rawLine, tsSec)
+                            } catch (t: Throwable) {
+                                RelayStateRepository.appendLog("[ESP] ingest failed: ${t.message}")
+                            }
+                        }
+                    },
+                    onStatus = { state, msg ->
+                        if (msg.isNotEmpty()) RelayStateRepository.appendLog(msg)
+                        val label = when (state) {
+                            "connected" -> "ESP: Connected"
+                            "listening" -> "ESP: Listening"
+                            "connecting" -> "ESP: Connecting"
+                            "reconnecting" -> "ESP: Waiting"
+                            "error" -> "ESP: Error"
+                            else -> "ESP: $state"
+                        }
+                        RelayStateRepository.update { cur ->
+                            val keepLiveReadout = state == "connected" && cur.espStatusText.startsWith("ESP: ") &&
+                                (cur.espStatusText.contains("g") || cur.espStatusText.contains("raw:"))
+                            cur.copy(
+                                espConnected = (state == "connected" || state == "listening"),
+                                espStatusText = if (keepLiveReadout) cur.espStatusText else label
+                            )
+                        }
+                    }
+                )
+                espManager = mgr
+                mgr.start()
+            }
 
             val grabber = RtmpFrameGrabber(
                 context = applicationContext,
@@ -298,6 +355,11 @@ class RelayForegroundService : Service() {
             RelayStateRepository.appendLog(logLine)
         }
         try {
+            espManager?.stop()
+        } catch (_: Throwable) {
+        }
+        espManager = null
+        try {
             frameGrabber?.stop()
         } catch (_: Throwable) {
         }
@@ -317,7 +379,9 @@ class RelayForegroundService : Service() {
                 isRunning = false,
                 isWsConnected = false,
                 status = finalStatus,
-                fps = 0.0
+                fps = 0.0,
+                espConnected = false,
+                espStatusText = "ESP: OFF"
             )
         }
     }
@@ -406,6 +470,36 @@ class RelayForegroundService : Service() {
 
             "barcode" -> {
                 if (message.isNotEmpty()) RelayStateRepository.appendLog(message)
+            }
+
+            "esp_status" -> {
+                val espState = obj.optString("state", "")
+                if (message.isNotEmpty()) RelayStateRepository.appendLog(message)
+                val label = when (espState) {
+                    "connected" -> "ESP: Connected"
+                    "connecting" -> "ESP: Connecting"
+                    "reconnecting" -> "ESP: Waiting"
+                    else -> "ESP: ${espState.ifBlank { "OK" }}"
+                }
+                RelayStateRepository.update {
+                    it.copy(
+                        espConnected = (espState == "connected"),
+                        espStatusText = label
+                    )
+                }
+            }
+
+            "esp_telemetry" -> {
+                val summary = obj.optString("summary", "Signal")
+                if (obj.optBoolean("log", false) && message.isNotEmpty()) {
+                    RelayStateRepository.appendLog(message)
+                }
+                RelayStateRepository.update {
+                    it.copy(
+                        espConnected = true,
+                        espStatusText = "ESP: $summary"
+                    )
+                }
             }
 
             "log" -> {
@@ -563,6 +657,7 @@ class RelayForegroundService : Service() {
         const val EXTRA_COLAB_URL = "extra_colab_url"
         const val EXTRA_RTMP_URL = "extra_rtmp_url"
         const val EXTRA_CAM2_URL = "extra_cam2_url"
+        const val EXTRA_ESP_URL = "extra_esp_url"
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_BUNDLE_DIR = "extra_bundle_dir"
 
@@ -574,7 +669,8 @@ class RelayForegroundService : Service() {
             colabUrl: String,
             rtmpUrl: String,
             cam2Url: String? = null,
-            bundleDir: String? = null
+            bundleDir: String? = null,
+            espUrl: String? = null
         ) {
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_START
@@ -582,6 +678,9 @@ class RelayForegroundService : Service() {
                 putExtra(EXTRA_RTMP_URL, rtmpUrl)
                 if (!cam2Url.isNullOrBlank()) {
                     putExtra(EXTRA_CAM2_URL, cam2Url.trim())
+                }
+                if (!espUrl.isNullOrBlank()) {
+                    putExtra(EXTRA_ESP_URL, espUrl.trim())
                 }
                 if (!bundleDir.isNullOrBlank()) {
                     putExtra(EXTRA_BUNDLE_DIR, bundleDir)
