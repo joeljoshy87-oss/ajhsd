@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GoCart Relay</string>
+    <string name="status_idle_default">IDLE | 0.0 fps | 0 ms</string>
+    <string name="cart_default">Cart: 0 items ($0.00)</string>
+    <string name="btn_upload_zip">Upload mobile_part.zip</string>
+    <string name="bundle_ready">Bundle: ready</string>
+    <string name="bundle_not_loaded">Not loaded</string>
+    <string name="hint_colab_url">Colab Link (https://.../?token=... or wss://...)</string>
+    <string name="hint_rtmp_url">RTMP Link</string>
+    <string name="default_rtmp_url">rtmp://127.0.0.1:1935/live</string>
+    <string name="toggle_cam2_show">+ Optional Cam 2</string>
+    <string name="toggle_cam2_hide">- Optional Cam 2</string>
+    <string name="hint_cam2_url">Optional Cam 2 RTMP Link</string>
+    <string name="btn_start">START</string>
+    <string name="btn_stop">STOP</string>
+    <string name="hint_command">Cmd: b &lt;code&gt;, 5449000000996, r, f, q</string>
+    <string name="btn_send">Send</string>
+    <string name="btn_reset">Reset</string>
+    <string name="logs_empty">Ready. Upload mobile_part.zip, paste Colab URL, tap START.</string>
+</resources>

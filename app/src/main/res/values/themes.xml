@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.GoCartRelay" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#238636</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSurface">#161B22</item>
+        <item name="colorOnSurface">#E6EDF3</item>
+        <item name="android:windowBackground">#0D1117</item>
+    </style>
+</resources>
