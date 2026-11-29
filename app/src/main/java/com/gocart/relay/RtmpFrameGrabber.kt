@@ -101,7 +101,7 @@ class RtmpFrameGrabber(
     companion object {
         const val MIN_CAPTURE_INTERVAL_MS = 83L
         const val MAX_EDGE_PX = 640
-        const val JPEG_QUALITY = 72
+        const val JPEG_QUALITY = 60
         val RETRY_DELAYS_MS = longArrayOf(1000L, 2000L, 5000L)
 
         fun computeScaledDimensions(srcW: Int, srcH: Int, maxEdge: Int = MAX_EDGE_PX): Pair<Int, Int> {
@@ -132,6 +132,7 @@ class RtmpFrameGrabber(
         private val released = AtomicBoolean(false)
         private var player: ExoPlayer? = null
         private var retryIndex = 0
+        private var seekedToLiveEdge = false
         private var pendingRetryRunnable: Runnable? = null
 
         @Volatile
@@ -226,7 +227,7 @@ class RtmpFrameGrabber(
 
         private fun initAndStartPlayer(surface: Surface) {
             val loadControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(250, 600, 100, 100)
+                .setBufferDurationsMs(150, 400, 50, 50)
                 .build()
 
             val exoPlayer = ExoPlayer.Builder(context)
@@ -246,6 +247,13 @@ class RtmpFrameGrabber(
                     if (released.get()) return
                     if (playbackState == Player.STATE_READY) {
                         retryIndex = 0
+                        if (!seekedToLiveEdge) {
+                            seekedToLiveEdge = true
+                            try {
+                                exoPlayer.seekToDefaultPosition()
+                            } catch (_: Throwable) {
+                            }
+                        }
                         onLog("[$label] RTMP stream ready (${videoWidth}x${videoHeight})")
                     } else if (playbackState == Player.STATE_ENDED) {
                         scheduleRetry("stream ended")
@@ -271,8 +279,19 @@ class RtmpFrameGrabber(
         }
 
         private fun prepareMediaSource(exoPlayer: ExoPlayer) {
+            seekedToLiveEdge = false
+            val liveConfig = MediaItem.LiveConfiguration.Builder()
+                .setTargetOffsetMs(50L)
+                .setMinOffsetMs(0L)
+                .setMaxOffsetMs(250L)
+                .setMaxPlaybackSpeed(1.5f)
+                .build()
+            val mediaItem = MediaItem.Builder()
+                .setUri(streamUrl)
+                .setLiveConfiguration(liveConfig)
+                .build()
             val mediaSource = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(context))
-                .createMediaSource(MediaItem.fromUri(streamUrl))
+                .createMediaSource(mediaItem)
             exoPlayer.setMediaSource(mediaSource)
             exoPlayer.playWhenReady = true
             exoPlayer.prepare()
