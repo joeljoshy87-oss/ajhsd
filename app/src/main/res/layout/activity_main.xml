@@ -282,6 +282,25 @@
             app:cornerRadius="6dp" />
 
         <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnModes"
+            android:layout_width="0dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="6dp"
+            android:layout_weight="0.8"
+            android:ellipsize="end"
+            android:insetTop="0dp"
+            android:insetBottom="0dp"
+            android:maxLines="1"
+            android:paddingStart="8dp"
+            android:paddingEnd="8dp"
+            android:text="@string/btn_modes"
+            android:textAllCaps="false"
+            android:textColor="#E6EDF3"
+            android:textSize="12sp"
+            app:backgroundTint="#21262D"
+            app:cornerRadius="6dp" />
+
+        <com.google.android.material.button.MaterialButton
             android:id="@+id/btnEnroll"
             android:layout_width="0dp"
             android:layout_height="38dp"

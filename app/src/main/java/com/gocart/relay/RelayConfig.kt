@@ -40,6 +40,36 @@ object RelayConfig {
     private val BT_MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
     private val PRICE_INPUT_REGEX = Regex("^(?:\\d+(?:\\.\\d{1,2})?|\\.\\d{1,2})$")
     private val SKU_SANITIZE_REGEX = Regex("[^A-Z0-9]+")
+    private val MODALITY_FLAG_KEYS = setOf(
+        "use_weight",
+        "use_cam1",
+        "use_cam2",
+        "use_barcode",
+        "use_visual",
+        "use_ocr",
+        "allow_show_and_put",
+        "allow_toss_in",
+        "enable_clump_guard",
+        "enable_tamper_guard",
+        "weight",
+        "cam1",
+        "cam",
+        "cam2",
+        "dual",
+        "ocr",
+        "barcode",
+        "bc",
+        "visual",
+        "art",
+        "show",
+        "way1",
+        "toss",
+        "way2",
+        "clump",
+        "stack",
+        "tamper"
+    )
+    private val MODALITY_BOOL_VALUES = setOf("on", "off", "1", "0", "true", "false")
 
     /**
      * Normalizes `https://host/?token=abc`, `http://host/?token=abc`, `wss://host/ws/cart?token=abc`,
@@ -250,6 +280,38 @@ object RelayConfig {
 
     fun isValidEspEndpoint(rawEndpoint: String?): Boolean = parseEspEndpoint(rawEndpoint) != null
 
+    private fun normalizeToggleArgs(rawArg: String): String? {
+        val parts = rawArg.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (parts.isEmpty() || parts.size > 2) return null
+        val flag = parts[0].lowercase(Locale.US)
+        if (flag == "all") {
+            if (parts.size == 1) return "all"
+            val value = parts[1].lowercase(Locale.US)
+            return if (value in setOf("on", "1", "true")) "all $value" else null
+        }
+        if (flag !in MODALITY_FLAG_KEYS) return null
+        if (parts.size == 1) return flag
+        val value = parts[1].lowercase(Locale.US)
+        return if (value in MODALITY_BOOL_VALUES) "$flag $value" else null
+    }
+
+    private fun normalizeSetModesArgs(rawArg: String): String? {
+        val trimmed = rawArg.trim()
+        if (trimmed.isEmpty()) return null
+        val items = trimmed.split(',')
+        val normalizedPairs = ArrayList<String>(items.size)
+        for (rawItem in items) {
+            val item = rawItem.trim()
+            val eqIdx = item.indexOf('=')
+            if (eqIdx <= 0 || eqIdx == item.lastIndex) return null
+            val key = item.substring(0, eqIdx).trim().lowercase(Locale.US)
+            val value = item.substring(eqIdx + 1).trim().lowercase(Locale.US)
+            if (key !in MODALITY_FLAG_KEYS || value !in MODALITY_BOOL_VALUES) return null
+            normalizedPairs.add("$key=$value")
+        }
+        return normalizedPairs.joinToString(",")
+    }
+
     /**
      * Formats a 1-line command bar entry into a concise human-readable summary string.
      * Returns `""` for blank input.
@@ -257,12 +319,23 @@ object RelayConfig {
     fun formatCommandSummary(rawLine: String): String {
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) return ""
-        val lower = trimmed.lowercase()
+        val lower = trimmed.lowercase(Locale.US)
         return when {
             lower in setOf("q", "quit", "exit") -> "Quit relay"
             lower in setOf("r", "reset") -> "Reset session"
             lower in setOf("f", "flush") -> "Flush evidence"
             lower == "tare" -> "Tare scale"
+            lower in setOf("modes", "status") -> "Query modality flags"
+            lower == "toggle" -> "Invalid command: missing toggle flag"
+            lower.startsWith("toggle ") || lower.startsWith("toggle\t") -> {
+                val norm = normalizeToggleArgs(trimmed.substring(7))
+                if (norm != null) "Toggle mode: $norm" else "Invalid command: $trimmed"
+            }
+            lower == "set_modes" -> "Invalid command: missing modality pairs"
+            lower.startsWith("set_modes ") || lower.startsWith("set_modes\t") -> {
+                val norm = normalizeSetModesArgs(trimmed.substring(10))
+                if (norm != null) "Set modes: $norm" else "Invalid command: $trimmed"
+            }
             lower == "cal" -> "Invalid command: missing calibration weight"
             lower.startsWith("cal ") || lower.startsWith("cal\t") -> {
                 val v = trimmed.substring(4).trim()
@@ -303,9 +376,17 @@ object RelayConfig {
     fun normalizeCommandInput(rawLine: String): String? {
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) return null
-        val lower = trimmed.lowercase()
-        if (lower in setOf("q", "quit", "exit", "r", "reset", "f", "flush", "tare")) {
+        val lower = trimmed.lowercase(Locale.US)
+        if (lower in setOf("q", "quit", "exit", "r", "reset", "f", "flush", "tare", "modes", "status")) {
             return lower
+        }
+        if (lower.startsWith("toggle ") || lower.startsWith("toggle\t")) {
+            val norm = normalizeToggleArgs(trimmed.substring(7))
+            return norm?.let { "toggle $it" }
+        }
+        if (lower.startsWith("set_modes ") || lower.startsWith("set_modes\t")) {
+            val norm = normalizeSetModesArgs(trimmed.substring(10))
+            return norm?.let { "set_modes $it" }
         }
         if (lower.startsWith("cal ") || lower.startsWith("cal\t")) {
             val arg = trimmed.substring(4).trim()

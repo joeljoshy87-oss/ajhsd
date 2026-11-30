@@ -1015,3 +1015,187 @@ def test_tare_calibrate_weight_ack_and_enroll_events_end_to_end(tmp_path: Path) 
     finally:
         bridge_runner.stop_relay()
         server.stop()
+
+
+def test_parse_command_modalities_toggle_set_modes_and_status() -> None:
+    assert json.loads(bridge_runner.parse_command("modes")) == {
+        "action": "cmd",
+        "payload": {"type": "get_modalities"},
+    }
+    assert json.loads(bridge_runner.parse_command("  STATUS ")) == {
+        "action": "cmd",
+        "payload": {"type": "get_modalities"},
+    }
+    assert json.loads(bridge_runner.parse_command("toggle all on")) == {
+        "action": "cmd",
+        "payload": {"type": "set_modalities", "preset": "all_on"},
+    }
+    assert json.loads(bridge_runner.parse_command("toggle all")) == {
+        "action": "cmd",
+        "payload": {"type": "set_modalities", "preset": "all_on"},
+    }
+    assert json.loads(bridge_runner.parse_command("toggle cam1 off")) == {
+        "action": "cmd",
+        "payload": {"type": "set_modalities", "updates": {"use_cam1": False}},
+    }
+    assert json.loads(bridge_runner.parse_command("toggle dual 0")) == {
+        "action": "cmd",
+        "payload": {"type": "set_modalities", "updates": {"use_cam2": False}},
+    }
+    # Flip against default True when omitted
+    assert json.loads(bridge_runner.parse_command("toggle bc")) == {
+        "action": "cmd",
+        "payload": {"type": "set_modalities", "updates": {"use_barcode": False}},
+    }
+    assert json.loads(
+        bridge_runner.parse_command("set_modes use_cam1=false,dual=0,ocr=on,way1=true,tamper=off")
+    ) == {
+        "action": "cmd",
+        "payload": {
+            "type": "set_modalities",
+            "updates": {
+                "use_cam1": False,
+                "use_cam2": False,
+                "use_ocr": True,
+                "allow_show_and_put": True,
+                "enable_tamper_guard": False,
+            },
+        },
+    }
+    for bad in (
+        "toggle",
+        "toggle unknown_flag off",
+        "toggle cam1 maybe",
+        "set_modes",
+        "set_modes cam1",
+        "set_modes bad=true",
+        "set_modes cam1=yes",
+    ):
+        assert json.loads(bridge_runner.parse_command(bad))["action"] == "error"
+
+
+def test_modality_outbound_suppression_and_modalities_state_sync(tmp_path: Path) -> None:
+    bundle_dir = _extract_mobile_zip(tmp_path / "bundle_modes")
+    from cloud.protocol import unpack_video_frame  # type: ignore
+
+    server = _LocalWsServer()
+    port = server.start()
+
+    try:
+        started = bridge_runner.start_relay(
+            f"ws://127.0.0.1:{port}/ws/cart?token=tok",
+            str(bundle_dir),
+        )
+        assert started is True
+
+        _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "ws_status" and e.get("state") == "connected" for e in evs
+            )
+        )
+
+        # 1) Disable use_cam2 only -> cam2_jpg is stripped before GCF1 pack
+        server.send_json(
+            {
+                "type": "modalities_state",
+                "session_id": "s1",
+                "modalities": {
+                    "use_weight": True,
+                    "use_cam1": True,
+                    "use_cam2": False,
+                    "use_barcode": True,
+                    "use_visual": True,
+                    "use_ocr": True,
+                    "allow_show_and_put": True,
+                    "allow_toss_in": True,
+                    "enable_clump_guard": True,
+                    "enable_tamper_guard": True,
+                },
+            }
+        )
+        mod_evs_1 = _drain_events_until(
+            lambda evs: any(e.get("type") == "modalities" for e in evs)
+        )
+        m1 = next(e for e in mod_evs_1 if e.get("type") == "modalities")
+        assert m1["summary"] == "OFF: cam2"
+        assert m1["message"] == "[Modes] OFF: cam2"
+
+        assert bridge_runner.can_accept_frame() is True
+        assert bridge_runner.push_frame(1.0, b"\xff\xd8cam1\xff\xd9", b"\xff\xd8cam2\xff\xd9") is True
+        assert _wait_until(lambda: len(server.received_binary) >= 1)
+        _, out_cam1, out_cam2 = unpack_video_frame(server.received_binary[-1])
+        assert out_cam1 == b"\xff\xd8cam1\xff\xd9"
+        assert out_cam2 is None
+
+        # 2) Disable use_cam1 + use_weight while keeping use_barcode=True
+        server.send_json(
+            {
+                "type": "modalities_state",
+                "session_id": "s1",
+                "modalities": {
+                    "use_weight": False,
+                    "use_cam1": False,
+                    "use_cam2": False,
+                    "use_barcode": True,
+                    "use_visual": True,
+                    "use_ocr": True,
+                    "allow_show_and_put": True,
+                    "allow_toss_in": True,
+                    "enable_clump_guard": True,
+                    "enable_tamper_guard": True,
+                },
+            }
+        )
+        mod_evs_2 = _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "modalities" and "cam1" in str(e.get("summary")) for e in evs
+            )
+        )
+        m2 = next(e for e in mod_evs_2 if e.get("type") == "modalities")
+        assert "weight" in m2["summary"] and "cam1" in m2["summary"]
+
+        # Toggle flip while active uses current modalities (use_cam1 is False -> flips to True)
+        assert json.loads(bridge_runner.parse_command("toggle cam1")) == {
+            "action": "cmd",
+            "payload": {"type": "set_modalities", "updates": {"use_cam1": True}},
+        }
+
+        sent_bin_before = len(server.received_binary)
+        assert bridge_runner.can_accept_frame() is False
+        assert bridge_runner.push_frame(2.0, b"\xff\xd8cam1\xff\xd9") is False
+        time.sleep(0.1)
+        assert len(server.received_binary) == sent_bin_before
+
+        # Weight sample is suppressed while ESP barcode is still allowed
+        esp_res = json.loads(
+            bridge_runner.ingest_esp_signal(
+                '{"grams": 355.0, "barcode": "5449000000996"}',
+                ts=12.0,
+            )
+        )
+        assert esp_res["ok"] is True
+        assert esp_res["queued_weight"] is False
+        assert esp_res["queued_barcode"] is True
+
+        assert _wait_until(
+            lambda: any(
+                json.loads(r).get("type") == "barcode" and json.loads(r).get("code") == "5449000000996"
+                for r in server.received_text
+            )
+        )
+        time.sleep(0.15)
+        assert not any(json.loads(r).get("type") == "weight_batch" for r in server.received_text)
+
+        # 3) Re-enable all via toggle all on -> sends preset="all_on"
+        assert json.loads(bridge_runner.send_command("toggle all on"))["ok"] is True
+        assert _wait_until(
+            lambda: any(
+                json.loads(r).get("type") == "set_modalities"
+                and json.loads(r).get("preset") == "all_on"
+                for r in server.received_text
+            )
+        )
+    finally:
+        bridge_runner.stop_relay()
+        server.stop()
+

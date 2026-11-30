@@ -110,6 +110,36 @@ class RelayConfigTest {
         assertNull(RelayConfig.normalizeCommandInput("123"))
         assertNull(RelayConfig.normalizeCommandInput("b "))
         assertNull(RelayConfig.normalizeCommandInput("unknown_cmd"))
+
+        assertEquals("Query modality flags", RelayConfig.formatCommandSummary("modes"))
+        assertEquals("Query modality flags", RelayConfig.formatCommandSummary(" STATUS "))
+        assertEquals("Toggle mode: all on", RelayConfig.formatCommandSummary("toggle all on"))
+        assertEquals("Toggle mode: cam1 off", RelayConfig.formatCommandSummary("TOGGLE CAM1 OFF"))
+        assertEquals(
+            "Set modes: use_cam1=false,use_weight=true",
+            RelayConfig.formatCommandSummary("set_modes use_cam1=false, use_weight=true")
+        )
+        assertTrue(RelayConfig.formatCommandSummary("toggle").startsWith("Invalid command:"))
+        assertTrue(RelayConfig.formatCommandSummary("toggle unknown off").startsWith("Invalid command:"))
+        assertTrue(RelayConfig.formatCommandSummary("set_modes").startsWith("Invalid command:"))
+        assertTrue(RelayConfig.formatCommandSummary("set_modes cam1=bad").startsWith("Invalid command:"))
+
+        assertEquals("modes", RelayConfig.normalizeCommandInput(" MODES "))
+        assertEquals("status", RelayConfig.normalizeCommandInput("Status"))
+        assertEquals("toggle all on", RelayConfig.normalizeCommandInput("toggle all on"))
+        assertEquals("toggle all", RelayConfig.normalizeCommandInput("TOGGLE ALL"))
+        assertEquals("toggle cam1 off", RelayConfig.normalizeCommandInput("TOGGLE  CAM1  OFF"))
+        assertEquals("toggle bc", RelayConfig.normalizeCommandInput("toggle bc"))
+        assertEquals(
+            "set_modes use_cam1=false,use_cam2=false,use_weight=true",
+            RelayConfig.normalizeCommandInput("set_modes USE_CAM1=FALSE, use_cam2=false, use_weight=true")
+        )
+        assertNull(RelayConfig.normalizeCommandInput("toggle"))
+        assertNull(RelayConfig.normalizeCommandInput("toggle all off"))
+        assertNull(RelayConfig.normalizeCommandInput("toggle badflag on"))
+        assertNull(RelayConfig.normalizeCommandInput("set_modes"))
+        assertNull(RelayConfig.normalizeCommandInput("set_modes badflag=true"))
+        assertNull(RelayConfig.normalizeCommandInput("set_modes use_cam1=maybe"))
     }
 
     @Test

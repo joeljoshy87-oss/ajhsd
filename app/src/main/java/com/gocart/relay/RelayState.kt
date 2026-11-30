@@ -32,7 +32,9 @@ data class RelayUiState(
     val logs: List<String> = emptyList(),
     val enrollInProgress: Boolean = false,
     val enrollStatusText: String = "",
-    val scaleFeedbackText: String = ""
+    val scaleFeedbackText: String = "",
+    val modalities: Map<String, Boolean> = emptyMap(),
+    val modesBadgeText: String = "ALL ON"
 ) {
     fun formatStatusLine(): String {
         val dollars = formatCents(cartTotalCents)

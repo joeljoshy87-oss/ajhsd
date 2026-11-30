@@ -37,7 +37,64 @@ _SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*)://")
 _ESP_TRUE_WORDS = frozenset({"1", "true", "yes", "on", "still", "stationary"})
 _ESP_FALSE_WORDS = frozenset({"0", "false", "no", "off", "moving", "motion"})
 
+_DEFAULT_MODALITIES: Dict[str, bool] = {
+    "use_cam1": True,
+    "use_cam2": True,
+    "use_weight": True,
+    "use_barcode": True,
+    "use_visual": True,
+    "use_ocr": True,
+    "allow_show_and_put": True,
+    "allow_toss_in": True,
+    "enable_clump_guard": True,
+    "enable_tamper_guard": True,
+}
+_MODALITY_ALIASES: Dict[str, str] = {
+    "use_cam1": "use_cam1",
+    "cam1": "use_cam1",
+    "cam": "use_cam1",
+    "use_cam2": "use_cam2",
+    "cam2": "use_cam2",
+    "dual": "use_cam2",
+    "use_weight": "use_weight",
+    "weight": "use_weight",
+    "use_barcode": "use_barcode",
+    "barcode": "use_barcode",
+    "bc": "use_barcode",
+    "use_visual": "use_visual",
+    "visual": "use_visual",
+    "art": "use_visual",
+    "use_ocr": "use_ocr",
+    "ocr": "use_ocr",
+    "allow_show_and_put": "allow_show_and_put",
+    "show": "allow_show_and_put",
+    "way1": "allow_show_and_put",
+    "allow_toss_in": "allow_toss_in",
+    "toss": "allow_toss_in",
+    "way2": "allow_toss_in",
+    "enable_clump_guard": "enable_clump_guard",
+    "clump": "enable_clump_guard",
+    "stack": "enable_clump_guard",
+    "enable_tamper_guard": "enable_tamper_guard",
+    "tamper": "enable_tamper_guard",
+}
+_MODALITY_SHORT_LABELS: Tuple[Tuple[str, str], ...] = (
+    ("use_weight", "weight"),
+    ("use_cam1", "cam1"),
+    ("use_cam2", "cam2"),
+    ("use_barcode", "barcode"),
+    ("use_visual", "visual"),
+    ("use_ocr", "ocr"),
+    ("allow_show_and_put", "show"),
+    ("allow_toss_in", "toss"),
+    ("enable_clump_guard", "clump"),
+    ("enable_tamper_guard", "tamper"),
+)
+_MODALITY_TRUE_TOKENS = frozenset({"1", "true", "on"})
+_MODALITY_FALSE_TOKENS = frozenset({"0", "false", "off"})
+
 _STATE_LOCK = threading.Lock()
+_MODALITIES: Dict[str, bool] = dict(_DEFAULT_MODALITIES)
 _BUNDLE_STATE: Dict[str, Any] = {
     "loaded": False,
     "bundle_dir": None,
@@ -524,6 +581,128 @@ def parse_esp_signal(raw_line: str, ts: Optional[float] = None) -> str:
     return json.dumps(parsed, ensure_ascii=False)
 
 
+def _resolve_modality_flag(raw_flag: str) -> Optional[str]:
+    """Resolve a user modality alias or canonical key to a ``CartModalityConfig`` field."""
+    cleaned = raw_flag.strip().lower().replace("-", "_")
+    return _MODALITY_ALIASES.get(cleaned)
+
+
+def _parse_modality_bool(raw_val: str) -> Optional[bool]:
+    """Parse ``on|off|1|0|true|false`` into a boolean, or ``None`` if invalid."""
+    tok = raw_val.strip().lower()
+    if tok in _MODALITY_TRUE_TOKENS:
+        return True
+    if tok in _MODALITY_FALSE_TOKENS:
+        return False
+    return None
+
+
+def _get_active_modalities() -> Dict[str, bool]:
+    """Return the active modality map from the running controller or module fallback."""
+    controller = _CONTROLLER
+    if controller is not None:
+        return controller.get_modalities()
+    with _STATE_LOCK:
+        return dict(_MODALITIES)
+
+
+def _format_modalities_summary(modalities: Dict[str, bool]) -> str:
+    """Format a concise summary string (``ALL ON`` or ``OFF: ...``) for UI display."""
+    off_labels = [
+        label
+        for key, label in _MODALITY_SHORT_LABELS
+        if not modalities.get(key, True)
+    ]
+    if not off_labels:
+        return "ALL ON"
+    return "OFF: " + ", ".join(off_labels)
+
+
+def _parse_toggle_command(text: str) -> Dict[str, Any]:
+    """Parse ``toggle <flag|all> [on|off]`` into a ``set_modalities`` command or error."""
+    parts = text.split()
+    if len(parts) < 2 or len(parts) > 3:
+        return {"action": "error", "message": "Usage: toggle <flag|all> [on|off]"}
+
+    raw_flag = parts[1].strip()
+    raw_state = parts[2].strip() if len(parts) == 3 else None
+
+    parsed_state: Optional[bool] = None
+    if raw_state is not None:
+        parsed_state = _parse_modality_bool(raw_state)
+        if parsed_state is None:
+            return {
+                "action": "error",
+                "message": f"Invalid state {raw_state!r}; use on/off/1/0/true/false.",
+            }
+
+    if raw_flag.lower() == "all":
+        if parsed_state is False:
+            return {
+                "action": "cmd",
+                "payload": {
+                    "type": "set_modalities",
+                    "updates": {k: False for k in _DEFAULT_MODALITIES},
+                },
+            }
+        return {
+            "action": "cmd",
+            "payload": {"type": "set_modalities", "preset": "all_on"},
+        }
+
+    canon_flag = _resolve_modality_flag(raw_flag)
+    if canon_flag is None:
+        return {
+            "action": "error",
+            "message": (
+                f"Unknown modality flag: {raw_flag!r}. Valid: weight, cam1, cam2, "
+                "ocr, barcode, visual, show, toss, clump, tamper, all."
+            ),
+        }
+
+    if parsed_state is None:
+        current = _get_active_modalities()
+        target_val = not bool(current.get(canon_flag, True))
+    else:
+        target_val = parsed_state
+
+    return {
+        "action": "cmd",
+        "payload": {"type": "set_modalities", "updates": {canon_flag: target_val}},
+    }
+
+
+def _parse_set_modes_command(text: str) -> Dict[str, Any]:
+    """Parse ``set_modes k=v,...`` into a ``set_modalities`` updates payload or error."""
+    arg = text[9:].strip()
+    if not arg:
+        return {"action": "error", "message": "Missing key=value pairs after 'set_modes'."}
+
+    updates: Dict[str, bool] = {}
+    for raw_pair in arg.split(","):
+        pair = raw_pair.strip()
+        if not pair or "=" not in pair:
+            return {
+                "action": "error",
+                "message": f"Invalid mode assignment {pair!r}; expected key=value.",
+            }
+        k_raw, v_raw = pair.split("=", 1)
+        canon_flag = _resolve_modality_flag(k_raw)
+        if canon_flag is None:
+            return {"action": "error", "message": f"Unknown modality flag: {k_raw.strip()!r}"}
+        parsed_bool = _parse_modality_bool(v_raw)
+        if parsed_bool is None:
+            return {
+                "action": "error",
+                "message": f"Invalid boolean value for {k_raw.strip()!r}: {v_raw.strip()!r}",
+            }
+        updates[canon_flag] = parsed_bool
+
+    if not updates:
+        return {"action": "error", "message": "No modality updates provided after 'set_modes'."}
+    return {"action": "cmd", "payload": {"type": "set_modalities", "updates": updates}}
+
+
 def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
     """Parse a 1-line command into a structured action dict, or ``None`` if blank."""
     if not isinstance(line, str):
@@ -541,6 +720,14 @@ def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
         return {"action": "cmd", "payload": {"type": "flush_evidence"}}
     if lower == "tare":
         return {"action": "cmd", "payload": {"type": "tare_scale"}}
+    if lower in {"modes", "status"}:
+        return {"action": "cmd", "payload": {"type": "get_modalities"}}
+
+    if lower == "toggle" or lower.startswith("toggle ") or lower.startswith("toggle\t"):
+        return _parse_toggle_command(text)
+
+    if lower == "set_modes" or lower.startswith("set_modes ") or lower.startswith("set_modes\t"):
+        return _parse_set_modes_command(text)
 
     if lower == "cal" or lower.startswith("cal ") or lower.startswith("cal\t"):
         arg = text[3:].strip()
@@ -689,6 +876,8 @@ class _RelayController:
 
         self._stop_event = threading.Event()
         self._ready_event = threading.Event()
+        self._modalities_lock = threading.Lock()
+        self._modalities: Dict[str, bool] = dict(_DEFAULT_MODALITIES)
         self._mailbox_lock = threading.Lock()
         self._latest_frame: Optional[Tuple[float, bytes]] = None
         self._dropped_frames: int = 0
@@ -751,8 +940,42 @@ class _RelayController:
         if thread is not None and thread.is_alive() and threading.current_thread() is not thread:
             thread.join(timeout=timeout_s)
 
+    def get_modalities(self) -> Dict[str, bool]:
+        with self._modalities_lock:
+            return dict(self._modalities)
+
+    def is_modality_enabled(self, flag: str) -> bool:
+        with self._modalities_lock:
+            return bool(self._modalities.get(flag, True))
+
+    def update_modalities(self, raw_modalities: Any) -> Dict[str, bool]:
+        with self._modalities_lock:
+            next_mods = dict(self._modalities)
+            if isinstance(raw_modalities, dict):
+                for key in _DEFAULT_MODALITIES:
+                    if key in raw_modalities and raw_modalities[key] is not None:
+                        parsed = _coerce_optional_bool(raw_modalities[key])
+                        next_mods[key] = parsed if parsed is not None else bool(raw_modalities[key])
+            self._modalities = next_mods
+            snapshot = dict(next_mods)
+
+        with _STATE_LOCK:
+            if _CONTROLLER is self:
+                _MODALITIES.clear()
+                _MODALITIES.update(snapshot)
+
+        if not snapshot.get("use_cam1", True):
+            with self._mailbox_lock:
+                self._latest_frame = None
+        if not snapshot.get("use_weight", True):
+            with self._esp_lock:
+                self._esp_samples.clear()
+        return snapshot
+
     def can_accept_frame(self) -> bool:
         if self._stop_event.is_set():
+            return False
+        if not self.is_modality_enabled("use_cam1"):
             return False
         with self._mailbox_lock:
             if not self._ws_connected:
@@ -767,6 +990,13 @@ class _RelayController:
     def push_frame(self, ts: Any, cam1_jpg: Any, cam2_jpg: Any = None) -> bool:
         if self._stop_event.is_set():
             return False
+        with self._modalities_lock:
+            use_cam1 = bool(self._modalities.get("use_cam1", True))
+            use_cam2 = bool(self._modalities.get("use_cam2", True))
+        if not use_cam1:
+            return False
+        if not use_cam2:
+            cam2_jpg = None
 
         try:
             cam1_bytes = _coerce_bytes(cam1_jpg)
@@ -881,6 +1111,9 @@ class _RelayController:
         weight_info = parsed.get("weight")
         barcode = parsed.get("barcode")
         tare = bool(parsed.get("tare"))
+        use_weight = self.is_modality_enabled("use_weight")
+        use_barcode = self.is_modality_enabled("use_barcode")
+        eff_barcode = barcode if use_barcode else None
 
         with self._esp_lock:
             if parsed.get("imu_stationary") is not None:
@@ -894,12 +1127,14 @@ class _RelayController:
 
             prev_hx711_ok = self._esp_state["hx711_ok"]
             hx711_ok = parsed.get("hx711_ok")
-            if hx711_ok is not None:
-                self._esp_state["hx711_ok"] = bool(hx711_ok)
-            elif isinstance(weight_info, dict):
-                self._esp_state["hx711_ok"] = True
+            if use_weight:
+                if hx711_ok is not None:
+                    self._esp_state["hx711_ok"] = bool(hx711_ok)
+                elif isinstance(weight_info, dict):
+                    self._esp_state["hx711_ok"] = True
             hx711_ok_changed = (
-                self._esp_state["hx711_ok"] is not None
+                use_weight
+                and self._esp_state["hx711_ok"] is not None
                 and self._esp_state["hx711_ok"] != prev_hx711_ok
             )
 
@@ -907,7 +1142,7 @@ class _RelayController:
             eff_hands = self._esp_state["hands_present"]
 
             queued_weight = False
-            if isinstance(weight_info, dict):
+            if use_weight and isinstance(weight_info, dict):
                 sample: Dict[str, Any] = {"ts": float(parsed["ts"])}
                 # Forward raw ADC counts authoritatively when present so server hx711_cal.json runs.
                 if "raw" in weight_info and weight_info["raw"] is not None:
@@ -931,7 +1166,7 @@ class _RelayController:
                     self._esp_samples.append(sample)
                     self._esp_state["samples_queued"] += 1
                     queued_weight = True
-            elif parsed.get("est_g") is not None:
+            elif use_weight and parsed.get("est_g") is not None:
                 est_only = _coerce_finite_float(parsed.get("est_g"))
                 if est_only is not None:
                     self._esp_state["last_est_g"] = est_only
@@ -940,7 +1175,7 @@ class _RelayController:
             should_emit = (
                 (now - last_emit) >= 0.25
                 or tare
-                or bool(barcode)
+                or bool(eff_barcode)
                 or hx711_ok_changed
                 or (self._esp_state["samples_queued"] == 1 and queued_weight)
             )
@@ -958,17 +1193,17 @@ class _RelayController:
                     pass
 
         queued_barcode = False
-        if barcode:
+        if eff_barcode:
             queued_barcode = self.enqueue_payload(
-                {"type": "barcode", "code": str(barcode), "ts": float(parsed["ts"])}
+                {"type": "barcode", "code": str(eff_barcode), "ts": float(parsed["ts"])}
             )
 
         if should_emit:
             self._emit_esp_telemetry_from_snap(
                 snap,
-                barcode=barcode,
+                barcode=eff_barcode,
                 tare=tare,
-                log=bool(tare or barcode),
+                log=bool(tare or eff_barcode),
             )
 
         return {
@@ -1323,6 +1558,20 @@ class _RelayController:
             )
             return
 
+        if mtype == "modalities_state":
+            snapshot = self.update_modalities(msg.get("modalities"))
+            summary = _format_modalities_summary(snapshot)
+            _enqueue_event(
+                {
+                    "type": "modalities",
+                    "session_id": msg.get("session_id"),
+                    "modalities": snapshot,
+                    "summary": summary,
+                    "message": f"[Modes] {summary}",
+                }
+            )
+            return
+
         if mtype == "barcode_ack":
             code = msg.get("code")
             accepted = bool(msg.get("accepted", True))
@@ -1563,6 +1812,8 @@ class _RelayController:
                                 item = self._take_frame()
                                 if item is None:
                                     continue
+                                if not self.is_modality_enabled("use_cam1"):
+                                    continue
 
                                 _ts, packet = item
                                 ack_event.clear()
@@ -1595,14 +1846,15 @@ class _RelayController:
                             while not self._stop_event.is_set():
                                 batch = self._drain_esp_samples()
                                 if batch:
-                                    async with ws_send_lock:
-                                        await ws.send(
-                                            json.dumps({"type": "weight_batch", "samples": batch})
-                                        )
-                                    with self._esp_lock:
-                                        self._esp_state["samples_sent"] += len(batch)
-                                        if self._esp_samples:
-                                            continue
+                                    if self.is_modality_enabled("use_weight"):
+                                        async with ws_send_lock:
+                                            await ws.send(
+                                                json.dumps({"type": "weight_batch", "samples": batch})
+                                            )
+                                        with self._esp_lock:
+                                            self._esp_state["samples_sent"] += len(batch)
+                                            if self._esp_samples:
+                                                continue
                                 try:
                                     await asyncio.wait_for(
                                         esp_flush_event.wait(), timeout=_WEIGHT_FLUSH_INTERVAL_S
@@ -1718,6 +1970,8 @@ def start_relay(
     with _STATE_LOCK:
         global _CONTROLLER
         _CONTROLLER = controller
+        _MODALITIES.clear()
+        _MODALITIES.update(_DEFAULT_MODALITIES)
     controller.start()
     return True
 
@@ -1728,6 +1982,8 @@ def stop_relay() -> None:
         global _CONTROLLER
         controller = _CONTROLLER
         _CONTROLLER = None
+        _MODALITIES.clear()
+        _MODALITIES.update(_DEFAULT_MODALITIES)
     if controller is not None:
         controller.stop(reason="stopped")
 

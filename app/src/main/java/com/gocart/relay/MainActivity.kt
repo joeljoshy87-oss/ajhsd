@@ -65,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private var activeBleScanTimeoutRunnable: Runnable? = null
     private var activeEspPickerDialog: AlertDialog? = null
     private var activeEnrollDialog: AlertDialog? = null
+    private var activeModesDialog: AlertDialog? = null
 
     private val zipPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -126,6 +127,8 @@ class MainActivity : AppCompatActivity() {
         activeEspPickerDialog = null
         activeEnrollDialog?.dismiss()
         activeEnrollDialog = null
+        activeModesDialog?.dismiss()
+        activeModesDialog = null
         super.onDestroy()
     }
 
@@ -239,6 +242,10 @@ class MainActivity : AppCompatActivity() {
             } else {
                 RelayForegroundService.sendCommand(this, "tare")
             }
+        }
+
+        binding.btnModes.setOnClickListener {
+            showModesDialog()
         }
 
         binding.btnEnroll.setOnClickListener {
@@ -919,11 +926,74 @@ class MainActivity : AppCompatActivity() {
         dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(COLOR_MUTED_TEXT)
     }
 
+    private fun showModesDialog() {
+        activeModesDialog?.dismiss()
+        activeModesDialog = null
+
+        val currentModalities = RelayForegroundService.uiState.value.modalities
+        val labels = Array<CharSequence>(MODALITY_ITEMS.size) { idx -> MODALITY_ITEMS[idx].second }
+        val checked = BooleanArray(MODALITY_ITEMS.size) { idx ->
+            currentModalities[MODALITY_ITEMS[idx].first] ?: true
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.modes_dialog_title)
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                checked[which] = isChecked
+            }
+            .setNeutralButton(R.string.btn_modes_all_on, null)
+            .setPositiveButton(R.string.btn_modes_apply, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (activeModesDialog === dialog) {
+                activeModesDialog = null
+            }
+        }
+
+        activeModesDialog = dialog
+        dialog.show()
+
+        dialog.listView?.setBackgroundColor(COLOR_DARK_BG)
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+            setTextColor(COLOR_GREEN)
+            setOnClickListener {
+                if (!RelayForegroundService.uiState.value.isRunning) {
+                    val msg = "Relay is not running."
+                    RelayStateRepository.appendLog("[CLI] $msg")
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val cmd = "set_modes " + MODALITY_ITEMS.indices.joinToString(",") { idx ->
+                    "${MODALITY_ITEMS[idx].first}=${checked[idx]}"
+                }
+                RelayForegroundService.sendCommand(this@MainActivity, cmd)
+                dialog.dismiss()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL)?.apply {
+            setTextColor(COLOR_WARN_AMBER_TEXT)
+            setOnClickListener {
+                if (!RelayForegroundService.uiState.value.isRunning) {
+                    val msg = "Relay is not running."
+                    RelayStateRepository.appendLog("[CLI] $msg")
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                RelayForegroundService.sendCommand(this@MainActivity, "toggle all on")
+                dialog.dismiss()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(COLOR_MUTED_TEXT)
+    }
+
     private fun sendCommandFromInput() {
         val raw = binding.etCommand.text?.toString().orEmpty()
         val normalized = RelayConfig.normalizeCommandInput(raw)
         if (normalized == null) {
-            val hint = "Use: b <code>, w <grams>, tare, cal <g>, r, f, or q"
+            val hint = "Use: b <code>, w <grams>, tare, cal <g>, modes, toggle <m>, r, f, or q"
             RelayStateRepository.appendLog("[CLI] $hint")
             Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
             return
@@ -1002,6 +1072,14 @@ class MainActivity : AppCompatActivity() {
             binding.btnStartStop.alpha = if (state.bundleLoaded) 1.0f else 0.75f
         }
 
+        if (state.modesBadgeText.isBlank() || state.modesBadgeText == "ALL ON") {
+            binding.btnModes.setText(R.string.btn_modes)
+            binding.btnModes.backgroundTintList = ColorStateList.valueOf(COLOR_SURFACE_PILL)
+        } else {
+            binding.btnModes.text = "Modes (${state.modesBadgeText})"
+            binding.btnModes.backgroundTintList = ColorStateList.valueOf(COLOR_WARN_AMBER)
+        }
+
         if (state.enrollInProgress) {
             binding.btnEnroll.text = "Enrolling..."
         } else {
@@ -1076,5 +1154,18 @@ class MainActivity : AppCompatActivity() {
         private val COLOR_DARK_INPUT_BG = Color.parseColor("#161B22")
         private val COLOR_TEXT_PRIMARY = Color.parseColor("#E6EDF3")
         private val COLOR_INPUT_HINT = Color.parseColor("#6E7681")
+
+        private val MODALITY_ITEMS = listOf(
+            "use_weight" to "Weight",
+            "use_cam1" to "Cam 1",
+            "use_cam2" to "Cam 2 (Dual)",
+            "use_barcode" to "Barcode",
+            "use_visual" to "Visual Art",
+            "use_ocr" to "OCR Text",
+            "allow_show_and_put" to "Way 1: Show & Put",
+            "allow_toss_in" to "Way 2: Toss In",
+            "enable_clump_guard" to "Clump Guard",
+            "enable_tamper_guard" to "Tamper Guard"
+        )
     }
 }

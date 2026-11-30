@@ -42,7 +42,12 @@ class RelayForegroundService : Service() {
     @Volatile
     private var bridgeModule: PyObject? = null
     private var eventPollingJob: Job? = null
+    private val grabberLock = Any()
     private var frameGrabber: RtmpFrameGrabber? = null
+    @Volatile
+    private var activeRtmpUrl: String? = null
+    @Volatile
+    private var activeCam2Url: String? = null
     private var espManager: EspTransportManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotificationUpdateMs = 0L
@@ -129,11 +134,9 @@ class RelayForegroundService : Service() {
         } catch (_: Throwable) {
         }
         espManager = null
-        try {
-            frameGrabber?.stop()
-        } catch (_: Throwable) {
-        }
-        frameGrabber = null
+        activeRtmpUrl = null
+        activeCam2Url = null
+        stopFrameGrabberLocked()
         try {
             bridgeModule?.callAttr("stop_relay")
         } catch (_: Throwable) {
@@ -218,7 +221,9 @@ class RelayForegroundService : Service() {
                     inferMs = 0.0,
                     droppedFrames = 0,
                     espConnected = false,
-                    espStatusText = initialEspText
+                    espStatusText = initialEspText,
+                    modalities = emptyMap(),
+                    modesBadgeText = "ALL ON"
                 )
             }
             updateNotification(force = true)
@@ -229,6 +234,8 @@ class RelayForegroundService : Service() {
             }
 
             bridgeModule = bridge
+            activeRtmpUrl = rtmpUrl
+            activeCam2Url = cam2Url
             relayActive.set(true)
             startEventPollingLoop(bridge)
 
@@ -271,39 +278,7 @@ class RelayForegroundService : Service() {
                 mgr.start()
             }
 
-            val grabber = RtmpFrameGrabber(
-                context = applicationContext,
-                cam1Url = rtmpUrl,
-                cam2Url = cam2Url,
-                canAcceptFrame = {
-                    val mod = bridgeModule
-                    if (!relayActive.get() || mod == null) {
-                        false
-                    } else {
-                        try {
-                            mod.callAttr("can_accept_frame").toBoolean()
-                        } catch (_: Throwable) {
-                            false
-                        }
-                    }
-                },
-                onFramePair = { cam1Jpeg, cam2Jpeg ->
-                    val mod = bridgeModule
-                    if (relayActive.get() && mod != null) {
-                        try {
-                            val tsSec = SystemClock.elapsedRealtime() / 1000.0
-                            mod.callAttr("push_frame", tsSec, cam1Jpeg, cam2Jpeg)
-                        } catch (t: Throwable) {
-                            RelayStateRepository.appendLog("[Frame] push failed: ${t.message}")
-                        }
-                    }
-                },
-                onLog = { line ->
-                    RelayStateRepository.appendLog(line)
-                }
-            )
-            frameGrabber = grabber
-            grabber.start()
+            startFrameGrabberIfStoppedLocked(rtmpUrl, cam2Url)
         } catch (t: Throwable) {
             val err = "[Error] Failed to start relay: ${t.message}"
             RelayStateRepository.appendLog(err)
@@ -433,11 +408,9 @@ class RelayForegroundService : Service() {
         } catch (_: Throwable) {
         }
         espManager = null
-        try {
-            frameGrabber?.stop()
-        } catch (_: Throwable) {
-        }
-        frameGrabber = null
+        activeRtmpUrl = null
+        activeCam2Url = null
+        stopFrameGrabberLocked()
 
         val mod = bridgeModule
         bridgeModule = null
@@ -458,9 +431,71 @@ class RelayForegroundService : Service() {
                 espStatusText = "ESP: OFF",
                 enrollInProgress = false,
                 enrollStatusText = "",
-                scaleFeedbackText = ""
+                scaleFeedbackText = "",
+                modalities = emptyMap(),
+                modesBadgeText = "ALL ON"
             )
         }
+    }
+
+    private fun createFrameGrabber(rtmpUrl: String, cam2Url: String?): RtmpFrameGrabber {
+        return RtmpFrameGrabber(
+            context = applicationContext,
+            cam1Url = rtmpUrl,
+            cam2Url = cam2Url,
+            canAcceptFrame = {
+                val mod = bridgeModule
+                if (!relayActive.get() || mod == null) {
+                    false
+                } else {
+                    try {
+                        mod.callAttr("can_accept_frame").toBoolean()
+                    } catch (_: Throwable) {
+                        false
+                    }
+                }
+            },
+            onFramePair = { cam1Jpeg, cam2Jpeg ->
+                val mod = bridgeModule
+                if (relayActive.get() && mod != null) {
+                    try {
+                        val tsSec = SystemClock.elapsedRealtime() / 1000.0
+                        mod.callAttr("push_frame", tsSec, cam1Jpeg, cam2Jpeg)
+                    } catch (t: Throwable) {
+                        RelayStateRepository.appendLog("[Frame] push failed: ${t.message}")
+                    }
+                }
+            },
+            onLog = { line ->
+                RelayStateRepository.appendLog(line)
+            }
+        )
+    }
+
+    private fun startFrameGrabberIfStoppedLocked(rtmpUrl: String, cam2Url: String?): Boolean {
+        val grabber = synchronized(grabberLock) {
+            if (!relayActive.get() || frameGrabber != null) {
+                return false
+            }
+            val nextGrabber = createFrameGrabber(rtmpUrl, cam2Url)
+            frameGrabber = nextGrabber
+            nextGrabber
+        }
+        grabber.start()
+        return true
+    }
+
+    private fun stopFrameGrabberLocked(): Boolean {
+        val grabber = synchronized(grabberLock) {
+            val existing = frameGrabber
+            frameGrabber = null
+            existing
+        } ?: return false
+        try {
+            grabber.stop()
+        } catch (_: Throwable) {
+        }
+        return true
     }
 
     /**
@@ -653,6 +688,40 @@ class RelayForegroundService : Service() {
                         enrollStatusText = logLine,
                         lastEventMessage = logLine
                     )
+                }
+            }
+
+            "modalities" -> {
+                val modObj = obj.optJSONObject("modalities")
+                val parsedModalities = LinkedHashMap<String, Boolean>()
+                if (modObj != null) {
+                    val keys = modObj.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        parsedModalities[key] = modObj.optBoolean(key, true)
+                    }
+                }
+                val offCount = parsedModalities.values.count { !it }
+                val badgeText = if (offCount == 0) "ALL ON" else "$offCount OFF"
+                val logLine = message.ifBlank { "[Modes] $badgeText" }
+                RelayStateRepository.appendLog(logLine)
+                RelayStateRepository.update {
+                    it.copy(
+                        modalities = parsedModalities,
+                        modesBadgeText = badgeText,
+                        lastEventMessage = logLine
+                    )
+                }
+                val useCam1 = parsedModalities["use_cam1"] ?: true
+                if (!useCam1) {
+                    if (stopFrameGrabberLocked()) {
+                        RelayStateRepository.appendLog("[Cam1] Paused RTMP grabber (use_cam1=false)")
+                    }
+                } else if (relayActive.get()) {
+                    val rtmp = activeRtmpUrl
+                    if (!rtmp.isNullOrBlank() && startFrameGrabberIfStoppedLocked(rtmp, activeCam2Url)) {
+                        RelayStateRepository.appendLog("[Cam1] Resumed RTMP grabber (use_cam1=true)")
+                    }
                 }
             }
 

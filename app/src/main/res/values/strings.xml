@@ -23,6 +23,10 @@
     <string name="btn_send">Send</string>
     <string name="btn_reset">Reset</string>
     <string name="btn_tare">Tare</string>
+    <string name="btn_modes">Modes</string>
+    <string name="modes_dialog_title">Cart Modalities</string>
+    <string name="btn_modes_all_on">All On</string>
+    <string name="btn_modes_apply">Apply</string>
     <string name="btn_enroll_item">Enroll Item</string>
     <string name="enroll_dialog_title">Enroll Product &amp; Calibrate</string>
     <string name="btn_capture_enroll">Capture &amp; Enroll</string>
