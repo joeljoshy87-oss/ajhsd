@@ -29,7 +29,10 @@ data class RelayUiState(
     val espConnected: Boolean = false,
     val espStatusText: String = "ESP: OFF",
     val lastEventMessage: String = "",
-    val logs: List<String> = emptyList()
+    val logs: List<String> = emptyList(),
+    val enrollInProgress: Boolean = false,
+    val enrollStatusText: String = "",
+    val scaleFeedbackText: String = ""
 ) {
     fun formatStatusLine(): String {
         val dollars = formatCents(cartTotalCents)

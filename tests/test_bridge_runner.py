@@ -738,3 +738,280 @@ def test_esp_raw_est_g_and_hx711_unplugged_heartbeat(tmp_path: Path) -> None:
         bridge_runner.stop_relay()
         esp_server.stop()
         colab_server.stop()
+
+
+def test_parse_command_tare_and_calibrate_variants() -> None:
+    assert json.loads(bridge_runner.parse_command("tare")) == {
+        "action": "cmd",
+        "payload": {"type": "tare_scale"},
+    }
+    assert json.loads(bridge_runner.parse_command("  TARE  ")) == {
+        "action": "cmd",
+        "payload": {"type": "tare_scale"},
+    }
+    assert json.loads(bridge_runner.parse_command("tare 100"))["action"] == "error"
+
+    cal1 = json.loads(bridge_runner.parse_command("cal 500"))
+    assert cal1 == {
+        "action": "cmd",
+        "payload": {"type": "calibrate_scale", "known_grams": pytest.approx(500.0)},
+    }
+    cal2 = json.loads(bridge_runner.parse_command("  CAL\t250.75  "))
+    assert cal2 == {
+        "action": "cmd",
+        "payload": {"type": "calibrate_scale", "known_grams": pytest.approx(250.75)},
+    }
+
+    for bad_cal in ("cal", "cal   ", "cal 0", "cal -50", "cal nan", "cal inf", "cal abc", "calibrate 500"):
+        assert json.loads(bridge_runner.parse_command(bad_cal))["action"] == "error"
+
+
+def test_send_enroll_command_validation_and_before_start() -> None:
+    assert json.loads(bridge_runner.send_enroll_command("", 199))["ok"] is False
+    assert json.loads(bridge_runner.send_enroll_command("   ", 199))["ok"] is False
+    assert json.loads(bridge_runner.send_enroll_command("Soda", -1))["ok"] is False
+    assert json.loads(bridge_runner.send_enroll_command("Soda", True))["ok"] is False  # type: ignore[arg-type]
+    assert json.loads(bridge_runner.send_enroll_command("Soda", 199, weight_grams=-5.0))["ok"] is False
+    assert json.loads(bridge_runner.send_enroll_command("Soda", 199, weight_grams=float("nan")))["ok"] is False
+    assert json.loads(bridge_runner.send_enroll_command("Soda", 199, frame_count=0))["ok"] is False
+
+    not_running = json.loads(
+        bridge_runner.send_enroll_command(
+            "Sparkling Water",
+            249,
+            sku_id="SKU_SPARKLING",
+            barcode="012345678905",
+            weight_grams=0.0,
+            frame_count=4,
+        )
+    )
+    assert not_running["ok"] is False
+    assert not_running["action"] == "enroll"
+    assert not_running["payload"] == {
+        "type": "enroll_item",
+        "name": "Sparkling Water",
+        "price_cents": 249,
+        "sku_id": "SKU_SPARKLING",
+        "barcode": "012345678905",
+        "weight_grams": 0.0,
+        "frame_count": 4,
+    }
+
+
+def test_tare_calibrate_weight_ack_and_enroll_events_end_to_end(tmp_path: Path) -> None:
+    bundle_dir = _extract_mobile_zip(tmp_path / "bundle_tare_enroll")
+    server = _LocalWsServer()
+    port = server.start()
+
+    try:
+        started = bridge_runner.start_relay(
+            f"ws://127.0.0.1:{port}/ws/cart?token=tok",
+            str(bundle_dir),
+        )
+        assert started is True
+
+        _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "ws_status" and e.get("state") == "connected" for e in evs
+            )
+        )
+
+        # 1) ESP reports stale-tare raw offset (+16845.4g local estimate).
+        bridge_runner.ingest_esp_signal(
+            '{"raw": 2570788, "est_g": 16845.4, "hx711_ok": true, "imu_stationary": true, "battery_mv": 3950}',
+            ts=1.0,
+        )
+        init_telem = _drain_events_until(
+            lambda evs: any(e.get("type") == "esp_telemetry" and e.get("raw") == 2570788 for e in evs)
+        )
+        ev_init = next(e for e in init_telem if e.get("type") == "esp_telemetry")
+        assert ev_init["summary"] == "16845.4g (raw) | Still | 3950mV"
+
+        # 2) Bare weight_ack without net_grams/is_settled emits nothing.
+        server.send_json({"type": "weight_ack", "count": 1, "ts": 1.0})
+        time.sleep(0.08)
+        assert json.loads(bridge_runner.next_event_batch(0.05)) == []
+
+        # 3) Send tare & cal commands over WS.
+        assert json.loads(bridge_runner.send_command("tare"))["ok"] is True
+        assert json.loads(bridge_runner.send_command("cal 500"))["ok"] is True
+        assert _wait_until(
+            lambda: any(json.loads(r).get("type") == "tare_scale" for r in server.received_text)
+            and any(json.loads(r).get("type") == "calibrate_scale" for r in server.received_text)
+        )
+        cal_msg = next(
+            json.loads(r)
+            for r in server.received_text
+            if json.loads(r).get("type") == "calibrate_scale"
+        )
+        assert cal_msg == {"type": "calibrate_scale", "known_grams": pytest.approx(500.0)}
+
+        # 4) Server sends tare_ack -> immediately updates ESP badge to calibrated 0.0g + emits scale_ack.
+        server.send_json(
+            {
+                "type": "tare_ack",
+                "ok": True,
+                "net_grams": 0.0,
+                "tare_offset": 2570788.0,
+                "counts_per_gram": 8.285,
+            }
+        )
+        tare_events = _drain_events_until(
+            lambda evs: any(e.get("type") == "scale_ack" and e.get("action") == "tare" for e in evs)
+            and any(e.get("type") == "esp_telemetry" and e.get("net_grams") == 0.0 for e in evs)
+        )
+        tare_telem = next(
+            e for e in tare_events if e.get("type") == "esp_telemetry" and e.get("net_grams") == 0.0
+        )
+        assert tare_telem["summary"] == "0.0g | Still | 3950mV"
+        assert tare_telem["log"] is False
+        tare_ack_ev = next(e for e in tare_events if e.get("type") == "scale_ack")
+        assert tare_ack_ev["ok"] is True
+        assert tare_ack_ev["net_grams"] == pytest.approx(0.0)
+        assert "0.0g" in tare_ack_ev["message"]
+
+        # 5) Server sends calibrate_ack (and error case) -> emits scale_ack.
+        server.send_json(
+            {
+                "type": "calibrate_ack",
+                "ok": True,
+                "known_grams": 500.0,
+                "net_grams": 500.0,
+                "counts_per_gram": 8.312,
+            }
+        )
+        server.send_json(
+            {"type": "calibrate_ack", "ok": False, "error": "Weight too small"}
+        )
+        cal_events = _drain_events_until(
+            lambda evs: sum(
+                1 for e in evs if e.get("type") == "scale_ack" and e.get("action") == "calibrate"
+            )
+            >= 2
+        )
+        cal_ok = next(
+            e for e in cal_events
+            if e.get("type") == "scale_ack" and e.get("action") == "calibrate" and e.get("ok") is True
+        )
+        assert cal_ok["counts_per_gram"] == pytest.approx(8.312)
+        assert "500.0g" in cal_ok["message"]
+        cal_err = next(
+            e for e in cal_events
+            if e.get("type") == "scale_ack" and e.get("action") == "calibrate" and e.get("ok") is False
+        )
+        assert cal_err["error"] == "Weight too small"
+
+        # 6) Rapid burst of weight_ack updates -> throttled esp_telemetry emission.
+        for idx in range(6):
+            server.send_json(
+                {
+                    "type": "weight_ack",
+                    "count": 1,
+                    "ts": 2.0 + idx * 0.01,
+                    "net_grams": 330.2 + idx * 0.1,
+                    "is_settled": False,
+                }
+            )
+        time.sleep(0.08)
+        burst_events = _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "esp_telemetry" and e.get("is_settled") is False for e in evs
+            )
+        )
+        weight_ack_telem = [
+            e for e in burst_events
+            if e.get("type") == "esp_telemetry" and e.get("is_settled") is False
+        ]
+        assert len(weight_ack_telem) == 1
+        assert weight_ack_telem[0]["summary"].startswith("330.2g")
+
+        # 7) send_enroll_command -> enroll_item WS message + enroll_progress + enroll_ack events.
+        enroll_resp = json.loads(
+            bridge_runner.send_enroll_command(
+                "Sparkling Water",
+                199,
+                sku_id="SKU_WATER",
+                barcode="",
+                weight_grams=0.0,
+                frame_count=4,
+            )
+        )
+        assert enroll_resp["ok"] is True
+        assert enroll_resp["action"] == "enroll"
+        assert _wait_until(
+            lambda: any(json.loads(r).get("type") == "enroll_item" for r in server.received_text)
+        )
+        enroll_cmd = next(
+            json.loads(r)
+            for r in server.received_text
+            if json.loads(r).get("type") == "enroll_item"
+        )
+        assert enroll_cmd == {
+            "type": "enroll_item",
+            "name": "Sparkling Water",
+            "price_cents": 199,
+            "sku_id": "SKU_WATER",
+            "barcode": "",
+            "weight_grams": 0.0,
+            "frame_count": 4,
+        }
+
+        server.send_json(
+            {
+                "type": "enroll_progress",
+                "captured": 2,
+                "total": 4,
+                "sku_id": "SKU_WATER",
+                "name": "Sparkling Water",
+                "stage": "capturing",
+            }
+        )
+        server.send_json(
+            {
+                "type": "enroll_ack",
+                "ok": True,
+                "sku_id": "SKU_WATER",
+                "name": "Sparkling Water",
+                "price_cents": 199,
+                "weight_grams": 512.3,
+                "weight_source": "load_cell",
+                "barcode": "012345678905",
+                "prototypes_indexed": 4,
+            }
+        )
+        server.send_json(
+            {
+                "type": "enroll_ack",
+                "ok": False,
+                "sku_id": "SKU_FAIL",
+                "error": "NO_FRAMES",
+            }
+        )
+
+        enroll_events = _drain_events_until(
+            lambda evs: any(e.get("type") == "enroll_progress" for e in evs)
+            and sum(1 for e in evs if e.get("type") == "enroll_ack") >= 2
+        )
+        prog = next(e for e in enroll_events if e.get("type") == "enroll_progress")
+        assert prog["captured"] == 2
+        assert prog["total"] == 4
+        assert "(2/4)" in prog["message"]
+
+        ack_ok = next(
+            e for e in enroll_events if e.get("type") == "enroll_ack" and e.get("ok") is True
+        )
+        assert ack_ok["sku_id"] == "SKU_WATER"
+        assert ack_ok["weight_grams"] == pytest.approx(512.3)
+        assert ack_ok["weight_source"] == "load_cell"
+        assert ack_ok["barcode"] == "012345678905"
+        assert ack_ok["prototypes_indexed"] == 4
+        assert "512.3g via load_cell" in ack_ok["message"]
+
+        ack_err = next(
+            e for e in enroll_events if e.get("type") == "enroll_ack" and e.get("ok") is False
+        )
+        assert ack_err["error"] == "NO_FRAMES"
+        assert "NO_FRAMES" in ack_err["message"]
+    finally:
+        bridge_runner.stop_relay()
+        server.stop()

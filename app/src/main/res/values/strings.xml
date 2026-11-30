@@ -19,8 +19,13 @@
     <string name="btn_esp_pick">Pick</string>
     <string name="btn_start">START</string>
     <string name="btn_stop">STOP</string>
-    <string name="hint_command">Cmd: b &lt;code&gt;, w &lt;grams&gt;, r, f, q</string>
+    <string name="hint_command">Cmd: b &lt;code&gt;, w &lt;g&gt;, tare, cal &lt;g&gt;, r, f, q</string>
     <string name="btn_send">Send</string>
     <string name="btn_reset">Reset</string>
+    <string name="btn_tare">Tare</string>
+    <string name="btn_enroll_item">Enroll Item</string>
+    <string name="enroll_dialog_title">Enroll Product &amp; Calibrate</string>
+    <string name="btn_capture_enroll">Capture &amp; Enroll</string>
+    <string name="btn_calibrate_scale">Calibrate Scale</string>
     <string name="logs_empty">Ready. Upload mobile_part.zip, paste Colab URL, tap START.</string>
 </resources>

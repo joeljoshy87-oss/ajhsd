@@ -86,6 +86,20 @@ class RelayForegroundService : Service() {
                 }
             }
 
+            ACTION_ENROLL -> {
+                val name = intent.getStringExtra(EXTRA_ENROLL_NAME).orEmpty()
+                val priceCents = intent.getIntExtra(EXTRA_ENROLL_PRICE_CENTS, 0)
+                val skuId = intent.getStringExtra(EXTRA_ENROLL_SKU_ID).orEmpty()
+                val barcode = intent.getStringExtra(EXTRA_ENROLL_BARCODE).orEmpty()
+                val weightGrams = intent.getDoubleExtra(EXTRA_ENROLL_WEIGHT_GRAMS, 0.0)
+                val frameCount = intent.getIntExtra(EXTRA_ENROLL_FRAME_COUNT, DEFAULT_ENROLL_FRAME_COUNT)
+                if (name.isNotBlank()) {
+                    workerExecutor.execute {
+                        dispatchEnroll(name, priceCents, skuId, barcode, weightGrams, frameCount)
+                    }
+                }
+            }
+
             ACTION_STOP -> {
                 workerExecutor.execute {
                     stopRelayPipeline(finalStatus = RelayStatus.STOPPED, logLine = "[Relay] Stopping...")
@@ -347,6 +361,66 @@ class RelayForegroundService : Service() {
         }
     }
 
+    private fun dispatchEnroll(
+        name: String,
+        priceCents: Int,
+        skuId: String,
+        barcode: String,
+        weightGrams: Double,
+        frameCount: Int
+    ) {
+        val mod = bridgeModule
+        if (!relayActive.get() || mod == null) {
+            val msg = "[Enroll] Relay is not running."
+            RelayStateRepository.appendLog(msg)
+            RelayStateRepository.update { it.copy(enrollInProgress = false, lastEventMessage = msg) }
+            return
+        }
+        try {
+            RelayStateRepository.update {
+                it.copy(
+                    enrollInProgress = true,
+                    enrollStatusText = "[Enroll] Requesting capture for $name..."
+                )
+            }
+            val respJson = mod.callAttr(
+                "send_enroll_command",
+                name,
+                priceCents,
+                skuId,
+                barcode,
+                weightGrams,
+                frameCount
+            ).toString()
+            val obj = JSONObject(respJson)
+            val ok = obj.optBoolean("ok", false)
+            val msg = obj.optString("message", "")
+            if (ok) {
+                RelayStateRepository.appendLog("[Enroll] Capture requested: $name ($skuId)")
+            } else {
+                val err = "[Enroll] ${msg.ifBlank { "Enroll request rejected." }}"
+                RelayStateRepository.appendLog(err)
+                RelayStateRepository.update {
+                    it.copy(
+                        enrollInProgress = false,
+                        enrollStatusText = err,
+                        lastEventMessage = err
+                    )
+                }
+            }
+        } catch (t: Throwable) {
+            val err = "[Enroll] Command error: ${t.message}"
+            RelayStateRepository.appendLog(err)
+            RelayStateRepository.update {
+                it.copy(
+                    enrollInProgress = false,
+                    enrollStatusText = err,
+                    lastEventMessage = err
+                )
+            }
+        }
+    }
+
     private fun stopRelayPipeline(finalStatus: RelayStatus, logLine: String?) {
         relayActive.set(false)
         eventPollingJob?.cancel()
@@ -381,7 +455,10 @@ class RelayForegroundService : Service() {
                 status = finalStatus,
                 fps = 0.0,
                 espConnected = false,
-                espStatusText = "ESP: OFF"
+                espStatusText = "ESP: OFF",
+                enrollInProgress = false,
+                enrollStatusText = "",
+                scaleFeedbackText = ""
             )
         }
     }
@@ -498,6 +575,83 @@ class RelayForegroundService : Service() {
                     it.copy(
                         espConnected = true,
                         espStatusText = "ESP: $summary"
+                    )
+                }
+            }
+
+            "scale_ack" -> {
+                val ok = obj.optBoolean("ok", true)
+                val hasNet = obj.has("net_grams") && !obj.isNull("net_grams")
+                val netGrams = if (hasNet) obj.optDouble("net_grams", Double.NaN) else Double.NaN
+                val err = obj.optString("error", "").ifBlank { obj.optString("detail", "") }
+                val logLine = message.ifBlank {
+                    if (ok) "[Scale] Updated" else "[Scale] Error: $err"
+                }
+                RelayStateRepository.appendLog(logLine)
+                RelayStateRepository.update { cur ->
+                    val nextEspStatus = if (ok && netGrams.isFinite()) {
+                        val cleanG = if (kotlin.math.abs(netGrams) < 0.05) 0.0 else netGrams
+                        String.format(Locale.US, "ESP: %.1fg", cleanG)
+                    } else {
+                        cur.espStatusText
+                    }
+                    cur.copy(
+                        espConnected = if (ok && netGrams.isFinite()) true else cur.espConnected,
+                        espStatusText = nextEspStatus,
+                        scaleFeedbackText = logLine,
+                        lastEventMessage = logLine
+                    )
+                }
+            }
+
+            "enroll_progress" -> {
+                val captured = obj.optInt("captured", obj.optInt("frames_captured", 0))
+                val total = obj.optInt("total", obj.optInt("frame_count", 0))
+                val logLine = message.ifBlank {
+                    if (total > 0) {
+                        "[Enroll] Capturing frames ($captured/$total)..."
+                    } else {
+                        "[Enroll] Capturing frames..."
+                    }
+                }
+                RelayStateRepository.appendLog(logLine)
+                RelayStateRepository.update {
+                    it.copy(
+                        enrollInProgress = true,
+                        enrollStatusText = logLine,
+                        lastEventMessage = logLine
+                    )
+                }
+            }
+
+            "enroll_ack" -> {
+                val ok = obj.optBoolean("ok", false)
+                val skuId = obj.optString("sku_id", "")
+                val name = obj.optString("name", "")
+                val hasWeight = obj.has("weight_grams") && !obj.isNull("weight_grams")
+                val weightGrams = if (hasWeight) obj.optDouble("weight_grams", 0.0) else 0.0
+                val err = obj.optString("error", "").ifBlank {
+                    obj.optString("detail", "Enrollment failed")
+                }
+                val logLine = message.ifBlank {
+                    if (ok) {
+                        String.format(
+                            Locale.US,
+                            "[Enroll] Enrolled %s (%s, %.1fg) — remove item to scan",
+                            name.ifBlank { skuId },
+                            skuId,
+                            weightGrams
+                        )
+                    } else {
+                        "[Enroll] Failed: $err"
+                    }
+                }
+                RelayStateRepository.appendLog(logLine)
+                RelayStateRepository.update {
+                    it.copy(
+                        enrollInProgress = false,
+                        enrollStatusText = logLine,
+                        lastEventMessage = logLine
                     )
                 }
             }
@@ -649,10 +803,12 @@ class RelayForegroundService : Service() {
         const val CHANNEL_ID = "gocart_relay_channel"
         const val NOTIF_ID = 4107
         private const val EVENT_POLL_WAIT_S = 0.15
+        private const val DEFAULT_ENROLL_FRAME_COUNT = 4
 
         const val ACTION_START = "com.gocart.relay.action.START"
         const val ACTION_STOP = "com.gocart.relay.action.STOP"
         const val ACTION_SEND_COMMAND = "com.gocart.relay.action.SEND_COMMAND"
+        const val ACTION_ENROLL = "com.gocart.relay.action.ENROLL"
 
         const val EXTRA_COLAB_URL = "extra_colab_url"
         const val EXTRA_RTMP_URL = "extra_rtmp_url"
@@ -660,6 +816,12 @@ class RelayForegroundService : Service() {
         const val EXTRA_ESP_URL = "extra_esp_url"
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_BUNDLE_DIR = "extra_bundle_dir"
+        const val EXTRA_ENROLL_NAME = "extra_enroll_name"
+        const val EXTRA_ENROLL_PRICE_CENTS = "extra_enroll_price_cents"
+        const val EXTRA_ENROLL_SKU_ID = "extra_enroll_sku_id"
+        const val EXTRA_ENROLL_BARCODE = "extra_enroll_barcode"
+        const val EXTRA_ENROLL_WEIGHT_GRAMS = "extra_enroll_weight_grams"
+        const val EXTRA_ENROLL_FRAME_COUNT = "extra_enroll_frame_count"
 
         val uiState: StateFlow<RelayUiState>
             get() = RelayStateRepository.uiState
@@ -700,6 +862,27 @@ class RelayForegroundService : Service() {
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_SEND_COMMAND
                 putExtra(EXTRA_COMMAND, command)
+            }
+            context.startService(intent)
+        }
+
+        fun enrollItem(
+            context: Context,
+            name: String,
+            priceCents: Int,
+            skuId: String = "",
+            barcode: String = "",
+            weightGrams: Double = 0.0,
+            frameCount: Int = DEFAULT_ENROLL_FRAME_COUNT
+        ) {
+            val intent = Intent(context, RelayForegroundService::class.java).apply {
+                action = ACTION_ENROLL
+                putExtra(EXTRA_ENROLL_NAME, name)
+                putExtra(EXTRA_ENROLL_PRICE_CENTS, priceCents)
+                putExtra(EXTRA_ENROLL_SKU_ID, skuId)
+                putExtra(EXTRA_ENROLL_BARCODE, barcode)
+                putExtra(EXTRA_ENROLL_WEIGHT_GRAMS, weightGrams)
+                putExtra(EXTRA_ENROLL_FRAME_COUNT, frameCount)
             }
             context.startService(intent)
         }

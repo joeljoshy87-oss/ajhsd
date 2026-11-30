@@ -1,6 +1,7 @@
 package com.gocart.relay
 
 import java.net.URI
+import java.util.Locale
 
 data class StartValidationResult(
     val ok: Boolean,
@@ -37,6 +38,8 @@ object RelayConfig {
     private val ALLOWED_STREAM_SCHEMES = setOf("rtmp", "rtmps", "http", "https", "file")
     private val SCHEME_PREFIX_REGEX = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://.*")
     private val BT_MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+    private val PRICE_INPUT_REGEX = Regex("^(?:\\d+(?:\\.\\d{1,2})?|\\.\\d{1,2})$")
+    private val SKU_SANITIZE_REGEX = Regex("[^A-Z0-9]+")
 
     /**
      * Normalizes `https://host/?token=abc`, `http://host/?token=abc`, `wss://host/ws/cart?token=abc`,
@@ -259,6 +262,17 @@ object RelayConfig {
             lower in setOf("q", "quit", "exit") -> "Quit relay"
             lower in setOf("r", "reset") -> "Reset session"
             lower in setOf("f", "flush") -> "Flush evidence"
+            lower == "tare" -> "Tare scale"
+            lower == "cal" -> "Invalid command: missing calibration weight"
+            lower.startsWith("cal ") || lower.startsWith("cal\t") -> {
+                val v = trimmed.substring(4).trim()
+                val grams = v.toDoubleOrNull()
+                if (grams != null && grams.isFinite() && grams > 0.0) {
+                    "Calibrate scale: $v g"
+                } else {
+                    "Invalid command: invalid calibration weight"
+                }
+            }
             lower.startsWith("b ") || lower.startsWith("b\t") -> {
                 val code = trimmed.substring(2).trim()
                 if (code.isNotEmpty()) "Barcode: $code" else "Invalid command: missing barcode"
@@ -290,8 +304,13 @@ object RelayConfig {
         val trimmed = rawLine.trim()
         if (trimmed.isEmpty()) return null
         val lower = trimmed.lowercase()
-        if (lower in setOf("q", "quit", "exit", "r", "reset", "f", "flush")) {
+        if (lower in setOf("q", "quit", "exit", "r", "reset", "f", "flush", "tare")) {
             return lower
+        }
+        if (lower.startsWith("cal ") || lower.startsWith("cal\t")) {
+            val arg = trimmed.substring(4).trim()
+            val grams = arg.toDoubleOrNull()
+            return if (grams != null && grams.isFinite() && grams > 0.0) "cal $arg" else null
         }
         if (lower.startsWith("b ") || lower.startsWith("b\t")) {
             val code = trimmed.substring(2).trim()
@@ -328,6 +347,34 @@ object RelayConfig {
             return trimmed
         }
         return null
+    }
+
+    /**
+     * Parses a dollar price string (e.g. `"3.50"`, `"$3.50"`, `"5"`, `".99"`) into integer cents.
+     * Returns `null` if blank, negative, malformed, or having more than 2 decimal places.
+     */
+    fun parsePriceDollarsToCents(raw: String): Int? {
+        val cleaned = raw.trim().removePrefix("$").trim()
+        if (!PRICE_INPUT_REGEX.matches(cleaned)) return null
+        val bd = cleaned.toBigDecimalOrNull() ?: return null
+        return try {
+            val cents = bd.movePointRight(2).intValueExact()
+            if (cents >= 0) cents else null
+        } catch (_: ArithmeticException) {
+            null
+        }
+    }
+
+    /**
+     * Builds a deterministic uppercase SKU ID from a product name (e.g. `"SKU_COCA_COLA_330ML"`).
+     */
+    fun buildEnrollSkuId(name: String): String {
+        val slug = SKU_SANITIZE_REGEX
+            .replace(name.trim().uppercase(Locale.US), "_")
+            .trim('_')
+            .take(32)
+            .trim('_')
+        return if (slug.isEmpty()) "SKU_ITEM" else "SKU_$slug"
     }
 
     fun validateStart(

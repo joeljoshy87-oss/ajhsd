@@ -539,6 +539,23 @@ def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
         return {"action": "cmd", "payload": {"type": "reset_session"}}
     if lower in {"f", "flush"}:
         return {"action": "cmd", "payload": {"type": "flush_evidence"}}
+    if lower == "tare":
+        return {"action": "cmd", "payload": {"type": "tare_scale"}}
+
+    if lower == "cal" or lower.startswith("cal ") or lower.startswith("cal\t"):
+        arg = text[3:].strip()
+        if not arg:
+            return {"action": "error", "message": "Missing known weight (grams) after 'cal'."}
+        known_grams = _coerce_finite_float(arg)
+        if known_grams is None or known_grams <= 0.0:
+            return {
+                "action": "error",
+                "message": f"Invalid calibration weight (must be > 0g): {arg!r}",
+            }
+        return {
+            "action": "cmd",
+            "payload": {"type": "calibrate_scale", "known_grams": float(known_grams)},
+        }
 
     if lower.startswith("b ") or lower.startswith("b\t"):
         code = text[2:].strip()
@@ -597,7 +614,10 @@ def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
 
     return {
         "action": "error",
-        "message": f"Unknown command: {text!r}. Use 'b <code>', 'w <grams>', 'r', 'f', or 'q'.",
+        "message": (
+            f"Unknown command: {text!r}. Use 'b <code>', 'w <grams>', "
+            "'tare', 'cal <grams>', 'r', 'f', or 'q'."
+        ),
     }
 
 
@@ -687,12 +707,15 @@ class _RelayController:
             "last_grams": None,
             "last_raw": None,
             "last_est_g": None,
+            "server_net_grams": None,
+            "server_is_settled": None,
             "hx711_ok": None,
             "battery_mv": None,
             "battery_pct": None,
             "samples_queued": 0,
             "samples_sent": 0,
             "last_telemetry_emit_ts": 0.0,
+            "last_weight_ack_emit_ts": 0.0,
         }
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -941,49 +964,11 @@ class _RelayController:
             )
 
         if should_emit:
-            parts = []
-            if snap["hx711_ok"] is False:
-                parts.append("HX711 unplugged")
-            elif snap["last_grams"] is not None:
-                parts.append(f"{snap['last_grams']:.1f}g")
-            elif snap["last_raw"] is not None and snap["last_est_g"] is not None:
-                disp_g = 0.0 if abs(snap["last_est_g"]) < 0.05 else snap["last_est_g"]
-                parts.append(f"{disp_g:.1f}g (raw)")
-            elif snap["last_raw"] is not None:
-                parts.append(f"raw:{snap['last_raw']}")
-            elif snap["last_est_g"] is not None:
-                disp_g = 0.0 if abs(snap["last_est_g"]) < 0.05 else snap["last_est_g"]
-                parts.append(f"{disp_g:.1f}g")
-            if snap["imu_stationary"] is True:
-                parts.append("Still")
-            elif snap["imu_stationary"] is False:
-                parts.append("Moving")
-            if snap["hands_present"] is True:
-                parts.append("Hands")
-            if snap["battery_pct"] is not None:
-                parts.append(f"{snap['battery_pct']:.0f}%")
-            elif snap["battery_mv"] is not None:
-                parts.append(f"{snap['battery_mv']}mV")
-            summary = " | ".join(parts) if parts else "Signal"
-            _enqueue_event(
-                {
-                    "type": "esp_telemetry",
-                    "grams": snap["last_grams"],
-                    "raw": snap["last_raw"],
-                    "est_g": snap["last_est_g"],
-                    "hx711_ok": snap["hx711_ok"],
-                    "imu_stationary": snap["imu_stationary"],
-                    "hands_present": snap["hands_present"],
-                    "battery_mv": snap["battery_mv"],
-                    "battery_pct": snap["battery_pct"],
-                    "barcode": barcode,
-                    "tare": tare,
-                    "summary": summary,
-                    "message": f"[ESP] Tare ({summary})" if tare else (
-                        f"[ESP] Barcode={barcode} ({summary})" if barcode else f"[ESP] {summary}"
-                    ),
-                    "log": bool(tare or barcode),
-                }
+            self._emit_esp_telemetry_from_snap(
+                snap,
+                barcode=barcode,
+                tare=tare,
+                log=bool(tare or barcode),
             )
 
         return {
@@ -992,6 +977,77 @@ class _RelayController:
             "queued_barcode": queued_barcode,
             "parsed": parsed,
         }
+
+    @staticmethod
+    def _format_esp_summary(snap: Dict[str, Any]) -> str:
+        parts = []
+        if snap.get("hx711_ok") is False:
+            parts.append("HX711 unplugged")
+        elif snap.get("server_net_grams") is not None:
+            net_g = float(snap["server_net_grams"])
+            disp_g = 0.0 if abs(net_g) < 0.05 else net_g
+            parts.append(f"{disp_g:.1f}g")
+        elif snap.get("last_grams") is not None:
+            last_g = float(snap["last_grams"])
+            disp_g = 0.0 if abs(last_g) < 0.05 else last_g
+            parts.append(f"{disp_g:.1f}g")
+        elif snap.get("last_raw") is not None and snap.get("last_est_g") is not None:
+            disp_g = 0.0 if abs(float(snap["last_est_g"])) < 0.05 else float(snap["last_est_g"])
+            parts.append(f"{disp_g:.1f}g (raw)")
+        elif snap.get("last_raw") is not None:
+            parts.append(f"raw:{snap['last_raw']}")
+        elif snap.get("last_est_g") is not None:
+            disp_g = 0.0 if abs(float(snap["last_est_g"])) < 0.05 else float(snap["last_est_g"])
+            parts.append(f"{disp_g:.1f}g")
+        if snap.get("imu_stationary") is True:
+            parts.append("Still")
+        elif snap.get("imu_stationary") is False:
+            parts.append("Moving")
+        if snap.get("hands_present") is True:
+            parts.append("Hands")
+        if snap.get("battery_pct") is not None:
+            parts.append(f"{float(snap['battery_pct']):.0f}%")
+        elif snap.get("battery_mv") is not None:
+            parts.append(f"{int(snap['battery_mv'])}mV")
+        return " | ".join(parts) if parts else "Signal"
+
+    @classmethod
+    def _emit_esp_telemetry_from_snap(
+        cls,
+        snap: Dict[str, Any],
+        *,
+        barcode: Optional[str] = None,
+        tare: bool = False,
+        log: bool = False,
+    ) -> str:
+        summary = cls._format_esp_summary(snap)
+        if tare:
+            msg_text = f"[ESP] Tare ({summary})"
+        elif barcode:
+            msg_text = f"[ESP] Barcode={barcode} ({summary})"
+        else:
+            msg_text = f"[ESP] {summary}"
+        _enqueue_event(
+            {
+                "type": "esp_telemetry",
+                "grams": snap.get("last_grams"),
+                "raw": snap.get("last_raw"),
+                "est_g": snap.get("last_est_g"),
+                "net_grams": snap.get("server_net_grams"),
+                "is_settled": snap.get("server_is_settled"),
+                "hx711_ok": snap.get("hx711_ok"),
+                "imu_stationary": snap.get("imu_stationary"),
+                "hands_present": snap.get("hands_present"),
+                "battery_mv": snap.get("battery_mv"),
+                "battery_pct": snap.get("battery_pct"),
+                "barcode": barcode,
+                "tare": tare,
+                "summary": summary,
+                "message": msg_text,
+                "log": bool(log),
+            }
+        )
+        return summary
 
     def _drain_esp_samples(self, max_items: int = 1024) -> list[Dict[str, Any]]:
         batch = []
@@ -1050,6 +1106,181 @@ class _RelayController:
             return
 
         if mtype == "weight_ack":
+            net_grams = _coerce_finite_float(msg.get("net_grams"))
+            is_settled = _coerce_optional_bool(msg.get("is_settled"))
+            if net_grams is None and is_settled is None:
+                return
+            now = time.monotonic()
+            with self._esp_lock:
+                prev_net = self._esp_state["server_net_grams"]
+                prev_settled = self._esp_state["server_is_settled"]
+                if net_grams is not None:
+                    self._esp_state["server_net_grams"] = net_grams
+                if is_settled is not None:
+                    self._esp_state["server_is_settled"] = is_settled
+                last_ack_emit = float(self._esp_state["last_weight_ack_emit_ts"])
+                settled_changed = is_settled is not None and is_settled != prev_settled
+                should_emit = (
+                    (now - last_ack_emit) >= 0.25
+                    or (prev_net is None and net_grams is not None)
+                    or settled_changed
+                )
+                if should_emit:
+                    self._esp_state["last_weight_ack_emit_ts"] = now
+                    self._esp_state["last_telemetry_emit_ts"] = now
+                snap = dict(self._esp_state)
+            if should_emit:
+                self._emit_esp_telemetry_from_snap(snap, log=False)
+            return
+
+        if mtype in ("tare_ack", "calibrate_ack"):
+            action = "tare" if mtype == "tare_ack" else "calibrate"
+            ok = bool(msg.get("ok", True))
+            net_grams = _coerce_finite_float(msg.get("net_grams"))
+            known_grams = _coerce_finite_float(msg.get("known_grams"))
+            tare_offset = _coerce_finite_float(msg.get("tare_offset"))
+            counts_per_gram = _coerce_finite_float(msg.get("counts_per_gram"))
+            is_settled = _coerce_optional_bool(msg.get("is_settled"))
+            err = msg.get("error") or msg.get("detail") or msg.get("message")
+
+            if ok and net_grams is not None:
+                now = time.monotonic()
+                with self._esp_lock:
+                    self._esp_state["server_net_grams"] = net_grams
+                    if is_settled is not None:
+                        self._esp_state["server_is_settled"] = is_settled
+                    elif action == "tare":
+                        self._esp_state["server_is_settled"] = True
+                    self._esp_state["last_weight_ack_emit_ts"] = now
+                    self._esp_state["last_telemetry_emit_ts"] = now
+                    snap = dict(self._esp_state)
+                self._emit_esp_telemetry_from_snap(
+                    snap,
+                    tare=(action == "tare"),
+                    log=False,
+                )
+
+            if ok:
+                if action == "tare":
+                    disp_g = 0.0 if (net_grams is None or abs(net_grams) < 0.05) else net_grams
+                    message = f"[Scale] Tare OK ({disp_g:.1f}g)"
+                else:
+                    g_val = net_grams if net_grams is not None else known_grams
+                    g_txt = f"{g_val:.1f}g" if g_val is not None else "OK"
+                    cpg_txt = f" ({counts_per_gram:.3f} cnt/g)" if counts_per_gram is not None else ""
+                    message = f"[Scale] Calibrated {g_txt}{cpg_txt}"
+            else:
+                label = "Tare" if action == "tare" else "Calibrate"
+                message = f"[Scale] {label} failed: {err or 'unknown error'}"
+
+            _enqueue_event(
+                {
+                    "type": "scale_ack",
+                    "action": action,
+                    "ok": ok,
+                    "net_grams": net_grams,
+                    "known_grams": known_grams,
+                    "tare_offset": tare_offset,
+                    "counts_per_gram": counts_per_gram,
+                    "error": str(err) if (not ok and err) else None,
+                    "message": message,
+                }
+            )
+            return
+
+        if mtype == "enroll_progress":
+            raw_cap = msg.get("captured", 0)
+            raw_tot = msg.get("total", msg.get("frame_count", 0))
+            captured = int(raw_cap) if isinstance(raw_cap, (int, float)) and not isinstance(raw_cap, bool) else 0
+            total = int(raw_tot) if isinstance(raw_tot, (int, float)) and not isinstance(raw_tot, bool) else 0
+            sku_id = msg.get("sku_id")
+            name = msg.get("name")
+            stage = str(msg.get("stage") or msg.get("status") or "capturing")
+            label = name or sku_id or "item"
+            if total > 0:
+                message = f"[Enroll] Capturing {label} ({captured}/{total})..."
+            else:
+                message = f"[Enroll] {stage} {label}..."
+            _enqueue_event(
+                {
+                    "type": "enroll_progress",
+                    "captured": captured,
+                    "total": total,
+                    "sku_id": sku_id,
+                    "name": name,
+                    "stage": stage,
+                    "message": message,
+                }
+            )
+            return
+
+        if mtype == "enroll_ack":
+            ok = bool(msg.get("ok", False))
+            sku_id = msg.get("sku_id")
+            name = msg.get("name")
+            raw_price = msg.get("price_cents")
+            price_cents = (
+                int(raw_price)
+                if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool)
+                else None
+            )
+            raw_wg = (
+                msg.get("weight_grams")
+                if msg.get("weight_grams") is not None
+                else msg.get("resolved_weight_grams")
+            )
+            weight_grams = _coerce_finite_float(raw_wg)
+            weight_source = msg.get("weight_source")
+            barcode = (
+                msg.get("barcode")
+                if msg.get("barcode") is not None
+                else msg.get("resolved_barcode")
+            )
+            raw_proto = msg.get("prototypes_indexed")
+            if raw_proto is None:
+                raw_proto = msg.get("total_prototypes_indexed")
+            prototypes_indexed = (
+                int(raw_proto)
+                if isinstance(raw_proto, (int, float)) and not isinstance(raw_proto, bool)
+                else None
+            )
+            err = (
+                msg.get("error")
+                or msg.get("error_message")
+                or msg.get("detail")
+                or msg.get("message")
+            )
+
+            if ok:
+                disp_name = name or sku_id or "Item"
+                w_part = (
+                    f" ({weight_grams:.1f}g via {weight_source or 'scale'})"
+                    if (weight_grams is not None and weight_grams > 0.0)
+                    else ""
+                )
+                bc_part = f" | bc={barcode}" if barcode else ""
+                message = (
+                    f"[Enroll] Enrolled {disp_name}{w_part}{bc_part}"
+                    " — remove item from scale to scan"
+                )
+            else:
+                message = f"[Enroll] Failed: {err or 'Enrollment failed'}"
+
+            _enqueue_event(
+                {
+                    "type": "enroll_ack",
+                    "ok": ok,
+                    "sku_id": sku_id,
+                    "name": name,
+                    "price_cents": price_cents,
+                    "weight_grams": weight_grams,
+                    "weight_source": weight_source,
+                    "barcode": barcode,
+                    "prototypes_indexed": prototypes_indexed,
+                    "error": str(err) if (not ok and err) else None,
+                    "message": message,
+                }
+            )
             return
 
         if mtype == "decision":
@@ -1404,12 +1635,18 @@ class _RelayController:
                             with self._mailbox_lock:
                                 self._ws_connected = False
                                 self._ack_ready = True
+                            with self._esp_lock:
+                                self._esp_state["server_net_grams"] = None
+                                self._esp_state["server_is_settled"] = None
                 except asyncio.CancelledError:
                     break
                 except Exception as exc:
                     with self._mailbox_lock:
                         self._ws_connected = False
                         self._ack_ready = True
+                    with self._esp_lock:
+                        self._esp_state["server_net_grams"] = None
+                        self._esp_state["server_is_settled"] = None
                     if self._stop_event.is_set():
                         break
                     _enqueue_event(
@@ -1584,6 +1821,101 @@ def send_command(line: str) -> str:
     return json.dumps(result)
 
 
+def send_enroll_command(
+    name: str,
+    price_cents: int,
+    sku_id: str = "",
+    barcode: str = "",
+    weight_grams: float = 0.0,
+    frame_count: int = 4,
+) -> str:
+    """Validate and enqueue an ``enroll_item`` command onto the active relay."""
+    clean_name = str(name).strip() if name is not None else ""
+    if not clean_name:
+        return json.dumps(
+            {"ok": False, "action": "enroll", "message": "Product name is required."},
+            ensure_ascii=False,
+        )
+
+    if isinstance(price_cents, bool):
+        return json.dumps(
+            {"ok": False, "action": "enroll", "message": "Invalid price_cents."},
+            ensure_ascii=False,
+        )
+    try:
+        price_int = int(price_cents)
+    except (TypeError, ValueError):
+        return json.dumps(
+            {"ok": False, "action": "enroll", "message": f"Invalid price_cents: {price_cents!r}"},
+            ensure_ascii=False,
+        )
+    if price_int < 0:
+        return json.dumps(
+            {"ok": False, "action": "enroll", "message": "price_cents must be >= 0."},
+            ensure_ascii=False,
+        )
+
+    if weight_grams is None:
+        weight_val = 0.0
+    else:
+        parsed_w = _coerce_finite_float(weight_grams)
+        if parsed_w is None or parsed_w < 0.0:
+            return json.dumps(
+                {"ok": False, "action": "enroll", "message": "weight_grams must be >= 0."},
+                ensure_ascii=False,
+            )
+        weight_val = float(parsed_w)
+
+    if isinstance(frame_count, bool):
+        return json.dumps(
+            {"ok": False, "action": "enroll", "message": "Invalid frame_count."},
+            ensure_ascii=False,
+        )
+    try:
+        fc_int = int(frame_count)
+    except (TypeError, ValueError):
+        return json.dumps(
+            {"ok": False, "action": "enroll", "message": f"Invalid frame_count: {frame_count!r}"},
+            ensure_ascii=False,
+        )
+    if fc_int <= 0:
+        return json.dumps(
+            {"ok": False, "action": "enroll", "message": "frame_count must be >= 1."},
+            ensure_ascii=False,
+        )
+
+    clean_sku = str(sku_id).strip() if sku_id is not None else ""
+    clean_barcode = str(barcode).strip() if barcode is not None else ""
+
+    payload: Dict[str, Any] = {
+        "type": "enroll_item",
+        "name": clean_name,
+        "price_cents": price_int,
+        "sku_id": clean_sku,
+        "barcode": clean_barcode,
+        "weight_grams": weight_val,
+        "frame_count": fc_int,
+    }
+
+    controller = _CONTROLLER
+    if controller is None:
+        return json.dumps(
+            {
+                "ok": False,
+                "action": "enroll",
+                "payload": payload,
+                "message": "Relay is not running.",
+            },
+            ensure_ascii=False,
+        )
+
+    accepted = controller.enqueue_payload(payload)
+    result: Dict[str, Any] = {"ok": accepted, "action": "enroll", "payload": payload}
+    if not accepted:
+        result["message"] = "Relay is stopping."
+    return json.dumps(result, ensure_ascii=False)
+
+
 def next_event_batch(wait_s: float = 0.15) -> str:
     """Wait up to ``wait_s`` for relay events and return a JSON array string."""
     timeout = max(0.0, float(wait_s))
@@ -1605,6 +1937,7 @@ __all__ = [
     "parse_esp_signal",
     "push_frame",
     "send_command",
+    "send_enroll_command",
     "start_relay",
     "stop_relay",
 ]

@@ -13,16 +13,25 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -36,6 +45,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.gocart.relay.databinding.ActivityMainBinding
+import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,6 +64,7 @@ class MainActivity : AppCompatActivity() {
     private var activeBleScanCallback: ScanCallback? = null
     private var activeBleScanTimeoutRunnable: Runnable? = null
     private var activeEspPickerDialog: AlertDialog? = null
+    private var activeEnrollDialog: AlertDialog? = null
 
     private val zipPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -108,6 +119,14 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         stopActiveBleScan()
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        activeEspPickerDialog?.dismiss()
+        activeEspPickerDialog = null
+        activeEnrollDialog?.dismiss()
+        activeEnrollDialog = null
+        super.onDestroy()
     }
 
     private fun applyEdgeToEdgeInsets() {
@@ -210,6 +229,20 @@ class MainActivity : AppCompatActivity() {
             } else {
                 RelayForegroundService.sendCommand(this, "r")
             }
+        }
+
+        binding.btnTare.setOnClickListener {
+            if (!RelayForegroundService.uiState.value.isRunning) {
+                val msg = "Relay is not running."
+                RelayStateRepository.appendLog("[CLI] $msg")
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            } else {
+                RelayForegroundService.sendCommand(this, "tare")
+            }
+        }
+
+        binding.btnEnroll.setOnClickListener {
+            showEnrollDialog()
         }
 
         binding.etCommand.setOnEditorActionListener { _, actionId, _ ->
@@ -639,11 +672,258 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showEnrollDialog() {
+        activeEnrollDialog?.dismiss()
+        activeEnrollDialog = null
+
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+
+        fun makeInputBg(): GradientDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(6).toFloat()
+            setColor(COLOR_DARK_INPUT_BG)
+            setStroke(dp(1), COLOR_DISABLED_GRAY)
+        }
+
+        fun makeLabel(text: String, topMarginDp: Int = 8): TextView = TextView(this).apply {
+            this.text = text
+            setTextColor(COLOR_MUTED_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (topMarginDp > 0) topMargin = dp(topMarginDp)
+            }
+        }
+
+        fun makeDarkInput(hintText: String, inputTypeFlags: Int): EditText = EditText(this).apply {
+            hint = hintText
+            inputType = inputTypeFlags
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_INPUT_HINT)
+            background = makeInputBg()
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            minimumHeight = dp(42)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
+            }
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_DARK_BG)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+
+        val liveScaleTv = TextView(this).apply {
+            val curState = RelayForegroundService.uiState.value
+            text = "Scale: ${curState.espStatusText}"
+            typeface = Typeface.MONOSPACE
+            setTextColor(if (curState.espConnected) COLOR_GREEN else COLOR_MUTED_TEXT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        container.addView(liveScaleTv)
+
+        container.addView(makeLabel("Product Name *", topMarginDp = 10))
+        val etName = makeDarkInput(
+            "e.g. Coca-Cola 330ml",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS
+        )
+        container.addView(etName)
+
+        container.addView(makeLabel("Price ($) *", topMarginDp = 10))
+        val etPrice = makeDarkInput(
+            "e.g. 1.50",
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        )
+        container.addView(etPrice)
+
+        container.addView(makeLabel("Barcode (optional)", topMarginDp = 10))
+        val etBarcode = makeDarkInput(
+            "Blank = auto-scan from camera",
+            InputType.TYPE_CLASS_TEXT
+        )
+        container.addView(etBarcode)
+
+        container.addView(makeLabel("Weight g (optional)", topMarginDp = 10))
+        val etWeight = makeDarkInput(
+            "Blank = auto-measure live ESP scale",
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        )
+        container.addView(etWeight)
+
+        val divider = View(this).apply {
+            setBackgroundColor(COLOR_DISABLED_GRAY)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(14)
+                bottomMargin = dp(10)
+            }
+        }
+        container.addView(divider)
+
+        val calHeader = TextView(this).apply {
+            text = "Scale Calibration (Known Weight)"
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(null, Typeface.BOLD)
+        }
+        container.addView(calHeader)
+
+        val calRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6)
+            }
+        }
+
+        val etKnownWeight = EditText(this).apply {
+            hint = "Known Weight (g), e.g. 500"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_INPUT_HINT)
+            background = makeInputBg()
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            minimumHeight = dp(42)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+
+        val btnCalibrate = MaterialButton(this).apply {
+            setText(R.string.btn_calibrate_scale)
+            setAllCaps(false)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            backgroundTintList = ColorStateList.valueOf(COLOR_SURFACE_PILL)
+            cornerRadius = dp(6)
+            setPadding(dp(12), 0, dp(12), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                dp(42)
+            ).apply {
+                marginStart = dp(8)
+            }
+        }
+
+        calRow.addView(etKnownWeight)
+        calRow.addView(btnCalibrate)
+        container.addView(calRow)
+
+        val scrollView = ScrollView(this).apply {
+            setBackgroundColor(COLOR_DARK_BG)
+            isFillViewport = true
+            addView(container)
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.enroll_dialog_title)
+            .setView(scrollView)
+            .setPositiveButton(R.string.btn_capture_enroll, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (activeEnrollDialog === dialog) {
+                activeEnrollDialog = null
+            }
+        }
+
+        btnCalibrate.setOnClickListener {
+            val rawKnown = etKnownWeight.text?.toString().orEmpty().trim()
+            val calCmd = RelayConfig.normalizeCommandInput("cal $rawKnown")
+            if (calCmd == null) {
+                etKnownWeight.error = "Enter known weight > 0g"
+                return@setOnClickListener
+            }
+            if (!RelayForegroundService.uiState.value.isRunning) {
+                val msg = "Relay is not running."
+                RelayStateRepository.appendLog("[CLI] $msg")
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            RelayForegroundService.sendCommand(this, calCmd)
+            Toast.makeText(this, "Sent: $calCmd", Toast.LENGTH_SHORT).show()
+        }
+
+        activeEnrollDialog = dialog
+        dialog.show()
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+            setTextColor(COLOR_GREEN)
+            setOnClickListener {
+                val name = etName.text?.toString().orEmpty().trim()
+                if (name.isEmpty()) {
+                    etName.error = "Enter product name"
+                    return@setOnClickListener
+                }
+                val priceRaw = etPrice.text?.toString().orEmpty().trim()
+                val priceCents = RelayConfig.parsePriceDollarsToCents(priceRaw)
+                if (priceCents == null) {
+                    etPrice.error = "Enter valid price (e.g. 1.50)"
+                    return@setOnClickListener
+                }
+                val barcode = etBarcode.text?.toString().orEmpty().trim()
+                val weightRaw = etWeight.text?.toString().orEmpty().trim()
+                val weightGrams = if (weightRaw.isEmpty()) {
+                    0.0
+                } else {
+                    val parsed = weightRaw.toDoubleOrNull()
+                    if (parsed == null || !parsed.isFinite() || parsed <= 0.0) {
+                        etWeight.error = "Leave blank or enter weight > 0g"
+                        return@setOnClickListener
+                    }
+                    parsed
+                }
+
+                if (!RelayForegroundService.uiState.value.isRunning) {
+                    val msg = "Relay is not running."
+                    RelayStateRepository.appendLog("[Enroll] $msg")
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+
+                val skuId = RelayConfig.buildEnrollSkuId(name)
+                RelayForegroundService.enrollItem(
+                    context = this@MainActivity,
+                    name = name,
+                    priceCents = priceCents,
+                    skuId = skuId,
+                    barcode = barcode,
+                    weightGrams = weightGrams,
+                    frameCount = ENROLL_FRAME_COUNT
+                )
+                Toast.makeText(this@MainActivity, "Capturing $ENROLL_FRAME_COUNT frames for $name...", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(COLOR_MUTED_TEXT)
+    }
+
     private fun sendCommandFromInput() {
         val raw = binding.etCommand.text?.toString().orEmpty()
         val normalized = RelayConfig.normalizeCommandInput(raw)
         if (normalized == null) {
-            val hint = "Use: b <code>, w <grams>, r, f, or q"
+            val hint = "Use: b <code>, w <grams>, tare, cal <g>, r, f, or q"
             RelayStateRepository.appendLog("[CLI] $hint")
             Toast.makeText(this, hint, Toast.LENGTH_SHORT).show()
             return
@@ -722,6 +1002,12 @@ class MainActivity : AppCompatActivity() {
             binding.btnStartStop.alpha = if (state.bundleLoaded) 1.0f else 0.75f
         }
 
+        if (state.enrollInProgress) {
+            binding.btnEnroll.text = "Enrolling..."
+        } else {
+            binding.btnEnroll.setText(R.string.btn_enroll_item)
+        }
+
         if (state.logs !== lastRenderedLogs && state.logs != lastRenderedLogs) {
             lastRenderedLogs = state.logs
             if (state.logs.isEmpty()) {
@@ -775,6 +1061,7 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_CAM2_URL = "cam2_url"
         private const val KEY_ESP_URL = "esp_url"
         private const val BLE_SCAN_TIMEOUT_MS = 5_000L
+        private const val ENROLL_FRAME_COUNT = 4
 
         private val COLOR_GREEN = Color.parseColor("#3FB950")
         private val COLOR_RED = Color.parseColor("#F85149")
@@ -785,5 +1072,9 @@ class MainActivity : AppCompatActivity() {
         private val COLOR_MUTED_TEXT = Color.parseColor("#8B949E")
         private val COLOR_SURFACE_PILL = Color.parseColor("#21262D")
         private val COLOR_DISABLED_GRAY = Color.parseColor("#30363D")
+        private val COLOR_DARK_BG = Color.parseColor("#0E1117")
+        private val COLOR_DARK_INPUT_BG = Color.parseColor("#161B22")
+        private val COLOR_TEXT_PRIMARY = Color.parseColor("#E6EDF3")
+        private val COLOR_INPUT_HINT = Color.parseColor("#6E7681")
     }
 }
