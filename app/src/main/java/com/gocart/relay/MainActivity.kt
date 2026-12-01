@@ -44,6 +44,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.gocart.camlib.LanBeacon
 import com.gocart.relay.databinding.ActivityMainBinding
 import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.Dispatchers
@@ -58,11 +59,14 @@ class MainActivity : AppCompatActivity() {
     private var cam2Visible = false
     private var espVisible = false
     private var pendingBtAction: (() -> Unit)? = null
+    private var pendingCameraAction: (() -> Unit)? = null
     private var lastRenderedLogs: List<String>? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeBleScanner: BluetoothLeScanner? = null
     private var activeBleScanCallback: ScanCallback? = null
     private var activeBleScanTimeoutRunnable: Runnable? = null
+    private var activeBeaconListener: LanBeacon.BeaconListener? = null
+    private var activeCamPickerDialog: AlertDialog? = null
     private var activeEspPickerDialog: AlertDialog? = null
     private var activeEnrollDialog: AlertDialog? = null
     private var activeModesDialog: AlertDialog? = null
@@ -98,6 +102,20 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingCameraAction
+        pendingCameraAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            val msg = "Camera permission is needed to use Phone Camera (phone://back or phone://front)."
+            RelayStateRepository.appendLog("[Perm] $msg")
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -123,6 +141,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopActiveBeaconListener()
+        activeCamPickerDialog?.dismiss()
+        activeCamPickerDialog = null
         activeEspPickerDialog?.dismiss()
         activeEspPickerDialog = null
         activeEnrollDialog?.dismiss()
@@ -200,6 +221,12 @@ class MainActivity : AppCompatActivity() {
         binding.tvToggleCam2.setOnClickListener {
             setCam2Visible(!cam2Visible)
         }
+        binding.btnPickCam1.setOnClickListener {
+            showCam1PickerDialog()
+        }
+        binding.btnPickCam2.setOnClickListener {
+            showCam2PickerDialog()
+        }
         binding.tvToggleEsp.setOnClickListener {
             setEspVisible(!espVisible)
         }
@@ -264,7 +291,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setCam2Visible(visible: Boolean) {
         cam2Visible = visible
-        binding.etCam2Url.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.llCam2Config.visibility = if (visible) View.VISIBLE else View.GONE
         binding.tvToggleCam2.setText(
             if (visible) R.string.toggle_cam2_hide else R.string.toggle_cam2_show
         )
@@ -276,6 +303,264 @@ class MainActivity : AppCompatActivity() {
         binding.tvToggleEsp.setText(
             if (visible) R.string.toggle_esp_hide else R.string.toggle_esp_show
         )
+    }
+
+    private fun ensureCameraPermission(onGranted: () -> Unit) {
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            onGranted()
+            return
+        }
+        pendingCameraAction = onGranted
+        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun stopActiveBeaconListener() {
+        val listener = activeBeaconListener
+        activeBeaconListener = null
+        try {
+            listener?.stop()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun applyCam1Selection(url: String) {
+        val trimmed = url.trim()
+        binding.etRtmpUrl.setText(trimmed)
+        prefs.edit().putString(KEY_RTMP_URL, trimmed).apply()
+    }
+
+    private fun applyCam2Selection(url: String) {
+        val trimmed = url.trim()
+        binding.etCam2Url.setText(trimmed)
+        prefs.edit().putString(KEY_CAM2_URL, trimmed).apply()
+        if (trimmed.isNotEmpty()) {
+            setCam2Visible(true)
+        }
+    }
+
+    private fun showCustomCameraUrlDialog(
+        title: String,
+        initialValue: String,
+        hintText: String,
+        onSelected: (String) -> Unit
+    ) {
+        activeCamPickerDialog?.dismiss()
+        activeCamPickerDialog = null
+
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(COLOR_DARK_BG)
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+
+        val prefill = initialValue.trim().takeIf {
+            it.startsWith("http://", ignoreCase = true) ||
+                it.startsWith("https://", ignoreCase = true) ||
+                it.startsWith("mjpeg://", ignoreCase = true)
+        } ?: "http://"
+
+        val input = EditText(this).apply {
+            setText(prefill)
+            setSelection(text.length)
+            hint = hintText
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setHintTextColor(COLOR_INPUT_HINT)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(6).toFloat()
+                setColor(COLOR_DARK_INPUT_BG)
+                setStroke(dp(1), COLOR_DISABLED_GRAY)
+            }
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            minimumHeight = dp(42)
+        }
+        container.addView(input)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(container)
+            .setPositiveButton(android.R.string.ok, null)
+            .setNegativeButton(android.R.string.cancel, null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (activeCamPickerDialog === dialog) {
+                activeCamPickerDialog = null
+            }
+        }
+
+        activeCamPickerDialog = dialog
+        dialog.show()
+
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+            setTextColor(COLOR_GREEN)
+            setOnClickListener {
+                val entered = input.text?.toString().orEmpty().trim()
+                if (!RelayConfig.validateRtmpUrl(entered)) {
+                    input.error = "Enter a valid http://, mjpeg://, rtsp://, or rtmp:// URL"
+                    return@setOnClickListener
+                }
+                onSelected(entered)
+                dialog.dismiss()
+            }
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(COLOR_MUTED_TEXT)
+    }
+
+    private fun showCam1PickerDialog() {
+        stopActiveBeaconListener()
+        activeCamPickerDialog?.dismiss()
+        activeCamPickerDialog = null
+
+        val options = listOf(
+            CamPickerOption("USB Webcam (RTMP 127.0.0.1:1935)", RelayConfig.DEFAULT_RTMP_URL),
+            CamPickerOption("This Phone Back Camera (phone://back)", "phone://back"),
+            CamPickerOption("This Phone Front Camera (phone://front)", "phone://front"),
+            CamPickerOption("HTTP MJPEG URL (http://...)", "", CamPickerAction.PROMPT_HTTP_URL)
+        )
+        val labels = options.map { it.label }.toTypedArray()
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Select Cam 1 Source")
+            .setItems(labels) { d, which ->
+                val picked = options.getOrNull(which) ?: return@setItems
+                d.dismiss()
+                when (picked.action) {
+                    CamPickerAction.SELECT_URL -> applyCam1Selection(picked.value)
+                    CamPickerAction.PROMPT_HTTP_URL -> showCustomCameraUrlDialog(
+                        title = "Cam 1 HTTP MJPEG URL",
+                        initialValue = binding.etRtmpUrl.text?.toString().orEmpty(),
+                        hintText = "http://192.168.1.50:8085/video",
+                        onSelected = ::applyCam1Selection
+                    )
+                    CamPickerAction.NOOP -> Unit
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+
+        dialog.setOnDismissListener {
+            if (activeCamPickerDialog === dialog) {
+                activeCamPickerDialog = null
+            }
+        }
+
+        activeCamPickerDialog = dialog
+        dialog.show()
+    }
+
+    private fun showCam2PickerDialog() {
+        stopActiveBeaconListener()
+        activeCamPickerDialog?.dismiss()
+        activeCamPickerDialog = null
+
+        val statusOption = CamPickerOption(
+            label = "LAN Discovery: Listening for Cam2 Host (UDP :${LanBeacon.DEFAULT_BEACON_PORT})...",
+            action = CamPickerAction.NOOP
+        )
+        val options = mutableListOf(
+            statusOption,
+            CamPickerOption("This Phone Back Camera (phone://back)", "phone://back"),
+            CamPickerOption("This Phone Front Camera (phone://front)", "phone://front"),
+            CamPickerOption("HTTP MJPEG / IP Webcam (http://.../video)", "", CamPickerAction.PROMPT_HTTP_URL),
+            CamPickerOption("RTMP Stream (rtmp://127.0.0.1:1935/cam2)", "rtmp://127.0.0.1:1935/cam2"),
+            CamPickerOption("Disable Cam 2 (Clear)", "")
+        )
+
+        val labels = options.map { it.label }.toMutableList()
+        val adapter = ArrayAdapter(this, android.R.layout.select_dialog_item, labels)
+
+        fun syncAdapter() {
+            labels.clear()
+            options.forEach { labels.add(it.label) }
+            adapter.notifyDataSetChanged()
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Select Cam 2 Source")
+            .setAdapter(adapter, null)
+            .setNegativeButton("Cancel") { _, _ -> stopActiveBeaconListener() }
+            .create()
+
+        dialog.setOnCancelListener { stopActiveBeaconListener() }
+        dialog.setOnDismissListener {
+            stopActiveBeaconListener()
+            if (activeCamPickerDialog === dialog) {
+                activeCamPickerDialog = null
+            }
+        }
+
+        var discoveredCount = 0
+        val listener = LanBeacon.BeaconListener(
+            port = LanBeacon.DEFAULT_BEACON_PORT,
+            onDiscovered = { rawUrl, _ ->
+                val validUrl = RelayConfig.parseCam2BeaconPayload("${LanBeacon.BEACON_PREFIX}$rawUrl")
+                    ?: return@BeaconListener
+                runOnUiThread {
+                    if (activeCamPickerDialog !== dialog || !dialog.isShowing) return@runOnUiThread
+                    val alreadyListed = options.any {
+                        it.action == CamPickerAction.SELECT_URL &&
+                            it.value.equals(validUrl, ignoreCase = true)
+                    }
+                    if (alreadyListed) return@runOnUiThread
+                    discoveredCount++
+                    statusOption.label =
+                        "LAN Discovery: Found $discoveredCount Cam 2 Host(s) (:${LanBeacon.DEFAULT_BEACON_PORT})"
+                    val statusIdx = options.indexOf(statusOption)
+                    val insertIdx = if (statusIdx >= 0) statusIdx + 1 else 0
+                    options.add(
+                        insertIdx,
+                        CamPickerOption(
+                            label = "Discovered Cam 2: $validUrl",
+                            value = validUrl
+                        )
+                    )
+                    syncAdapter()
+                }
+            },
+            onLog = { line ->
+                RelayStateRepository.appendLog(line)
+            }
+        )
+
+        activeCamPickerDialog = dialog
+        activeBeaconListener = listener
+        dialog.show()
+
+        dialog.listView?.setOnItemClickListener { _, _, which, _ ->
+            val picked = options.getOrNull(which) ?: return@setOnItemClickListener
+            when (picked.action) {
+                CamPickerAction.NOOP -> Unit
+                CamPickerAction.SELECT_URL -> {
+                    stopActiveBeaconListener()
+                    applyCam2Selection(picked.value)
+                    dialog.dismiss()
+                }
+                CamPickerAction.PROMPT_HTTP_URL -> {
+                    stopActiveBeaconListener()
+                    dialog.dismiss()
+                    showCustomCameraUrlDialog(
+                        title = "Cam 2 HTTP MJPEG URL",
+                        initialValue = binding.etCam2Url.text?.toString().orEmpty(),
+                        hintText = "http://192.168.43.100:8085/video",
+                        onSelected = ::applyCam2Selection
+                    )
+                }
+            }
+        }
+
+        listener.start()
     }
 
     private fun ensureBluetoothPermissions(
@@ -657,6 +942,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val espSpec = RelayConfig.parseEspEndpoint(espEndpoint)
+        val needsBt = espSpec != null && (
+            espSpec.mode == EspTransportMode.BLUETOOTH_CLASSIC ||
+                espSpec.mode == EspTransportMode.BLUETOOTH_BLE
+            )
+        val needsCamera = RelayConfig.usesLocalCameraSource(rtmpUrl, cam2Url)
+
         val launchRelay = {
             val bundleDir = MobileZipManager.getBundleDir(this).absolutePath
             RelayForegroundService.startRelay(
@@ -668,14 +959,17 @@ class MainActivity : AppCompatActivity() {
                 espUrl = espEndpoint
             )
         }
-        if (espSpec != null && (
-                espSpec.mode == EspTransportMode.BLUETOOTH_CLASSIC ||
-                    espSpec.mode == EspTransportMode.BLUETOOTH_BLE
-                )
-        ) {
-            ensureBluetoothPermissions(requireScan = false, onGranted = launchRelay)
+        val afterCameraCheck = {
+            if (needsBt) {
+                ensureBluetoothPermissions(requireScan = false, onGranted = launchRelay)
+            } else {
+                launchRelay()
+            }
+        }
+        if (needsCamera) {
+            ensureCameraPermission(onGranted = afterCameraCheck)
         } else {
-            launchRelay()
+            afterCameraCheck()
         }
     }
 
@@ -1110,6 +1404,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private enum class CamPickerAction {
+        SELECT_URL,
+        PROMPT_HTTP_URL,
+        NOOP
+    }
+
+    private data class CamPickerOption(
+        var label: String,
+        val value: String = "",
+        val action: CamPickerAction = CamPickerAction.SELECT_URL
+    )
 
     private enum class EspPickerAction {
         SELECT_ENDPOINT,

@@ -35,7 +35,7 @@ object RelayConfig {
     const val DEFAULT_ESP_UDP_URL = "udp://8888"
 
     private val ALLOWED_COLAB_SCHEMES = setOf("https", "http", "wss", "ws")
-    private val ALLOWED_STREAM_SCHEMES = setOf("rtmp", "rtmps", "http", "https", "file")
+    private val ALLOWED_STREAM_SCHEMES = setOf("rtmp", "rtmps", "http", "https", "file", "rtsp", "mjpeg", "phone")
     private val SCHEME_PREFIX_REGEX = Regex("^([A-Za-z][A-Za-z0-9+.-]*)://.*")
     private val BT_MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
     private val PRICE_INPUT_REGEX = Regex("^(?:\\d+(?:\\.\\d{1,2})?|\\.\\d{1,2})$")
@@ -145,25 +145,97 @@ object RelayConfig {
     fun isValidColabUrl(rawUrl: String): Boolean = normalizeColabUrl(rawUrl) != null
 
     /**
-     * Validates an RTMP (or HTTP/HTTPS/file) video source URL without Android framework dependencies.
+     * Normalizes stream URLs for consistent validation and source routing:
+     * - Converts `mjpeg://...` to `http://...`
+     * - Normalizes `phone://back` / `phone://front` case-insensitively
+     */
+    fun normalizeStreamUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return ""
+        val lower = trimmed.lowercase(Locale.US)
+        return when {
+            lower.startsWith("mjpeg://") -> "http://" + trimmed.substring(8)
+            lower == "phone://back" || lower == "phone://back/" -> "phone://back"
+            lower == "phone://front" || lower == "phone://front/" -> "phone://front"
+            else -> trimmed
+        }
+    }
+
+    /**
+     * Validates a video source URL (RTMP/RTMPS, RTSP, HTTP/HTTPS/MJPEG, file, or `phone://back`/`phone://front`)
+     * without Android framework dependencies.
      */
     fun validateRtmpUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return false
+        val normalized = normalizeStreamUrl(trimmed)
+        if (normalized.isEmpty()) return false
         val uri = try {
-            URI(trimmed)
+            URI(normalized)
         } catch (_: Exception) {
             return false
         }
-        val scheme = uri.scheme?.lowercase() ?: return false
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return false
         if (scheme !in ALLOWED_STREAM_SCHEMES) return false
         if (scheme == "file") return !uri.path.isNullOrBlank()
+        if (scheme == "phone") {
+            val host = uri.host?.lowercase(Locale.US) ?: return false
+            val authority = uri.rawAuthority?.lowercase(Locale.US) ?: return false
+            return authority == host &&
+                (host == "back" || host == "front") &&
+                uri.rawPath.isNullOrEmpty() &&
+                uri.rawQuery == null &&
+                uri.rawFragment == null
+        }
         val authority = uri.rawAuthority ?: return false
         val host = uri.host ?: authority.substringBefore(':')
         return host.isNotBlank() && !authority.any { it.isWhitespace() }
     }
 
     fun isValidStreamUrl(rawUrl: String): Boolean = validateRtmpUrl(rawUrl)
+
+    fun isPhoneCameraUrl(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val normalized = normalizeStreamUrl(trimmed)
+        return normalized == "phone://back" || normalized == "phone://front"
+    }
+
+    fun isPhoneFrontUrl(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        return normalizeStreamUrl(trimmed) == "phone://front"
+    }
+
+    fun usesLocalCameraSource(cam1Url: String?, cam2Url: String? = null): Boolean =
+        isPhoneCameraUrl(cam1Url) || isPhoneCameraUrl(cam2Url)
+
+    /**
+     * Validates a UDP LAN discovery beacon payload (`GOCART_CAM2 http://<ip>:8085/video`)
+     * and returns the trimmed HTTP(S) URL, or `null` if malformed.
+     */
+    fun parseCam2BeaconPayload(raw: String): String? {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("GOCART_CAM2")) return null
+        val rest = trimmed.removePrefix("GOCART_CAM2")
+        if (rest.isEmpty() || !rest[0].isWhitespace()) return null
+        val url = rest.trim()
+        if (url.isEmpty() || url.any { it.isWhitespace() }) return null
+        val uri = try {
+            URI(url)
+        } catch (_: Exception) {
+            return null
+        }
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+        if (scheme != "http") return null
+        val authority = uri.rawAuthority?.takeIf { it.isNotBlank() } ?: return null
+        if (authority.any { it.isWhitespace() }) return null
+        val host = uri.host?.takeIf { it.isNotBlank() }
+            ?: authority.substringBefore(':').takeIf { it.isNotBlank() }
+            ?: return null
+        if (host.any { it.isWhitespace() }) return null
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return null
+        return "http://" + url.substring("http://".length)
+    }
 
     /**
      * Parses and validates an optional ESP32 telemetry endpoint:
@@ -480,7 +552,7 @@ object RelayConfig {
         if (!validateRtmpUrl(rtmpUrl)) {
             return StartValidationResult(
                 ok = false,
-                errorMessage = "Enter a valid RTMP link (e.g. $DEFAULT_RTMP_URL)."
+                errorMessage = "Enter a valid Cam 1 source (rtmp://, rtsp://, http://, mjpeg://, phone://back, or phone://front)."
             )
         }
         val cam2 = cam2Url?.trim().orEmpty()

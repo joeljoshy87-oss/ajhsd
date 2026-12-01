@@ -23,24 +23,33 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import com.gocart.camlib.HttpMjpegSource
+import com.gocart.camlib.PhoneCameraSource
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
- * Offscreen Media3 RTMP decoder + EGL14 Pbuffer/FBO frame grabber.
+ * Multi-source offscreen frame grabber supporting:
+ * - `phone://back` and `phone://front` via [PhoneCameraSource]
+ * - `http://`, `https://`, and `mjpeg://` via [HttpMjpegSource]
+ * - `rtsp://` via Media3 [RtspMediaSource.Factory] + EGL14 Pbuffer/FBO
+ * - `rtmp://`, `rtmps://`, and `file://` via Media3 [ProgressiveMediaSource] + EGL14 Pbuffer/FBO
  *
- * - All ExoPlayer API calls run strictly on [CameraPipeline]'s dedicated playback [HandlerThread].
+ * - All ExoPlayer API calls run strictly on [ExoGlPipeline]'s dedicated playback [HandlerThread].
  * - [SurfaceTexture.updateTexImage] is always called on every available frame so MediaCodec / MediaMTX
  *   buffers never back up.
- * - GPU->CPU [GLES20.glReadPixels] + JPEG Q72 compression run only when
+ * - GPU->CPU [GLES20.glReadPixels] + JPEG Q60 compression run only when
  *   `(nowMs - lastCaptureMs) >= 83L` AND [canAcceptFrame] returns `true`.
- * - Single-cam mode (`cam2Url == null` or blank) allocates only 1 player + 1 GL context.
+ * - Single-cam mode (`cam2Url == null` or blank) allocates only 1 pipeline.
+ * - [setCam2Active] cleanly stops/restarts Cam 2 without interrupting Cam 1.
  */
 @OptIn(UnstableApi::class)
 class RtmpFrameGrabber(
@@ -53,49 +62,160 @@ class RtmpFrameGrabber(
 ) {
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
+    private val pipelineLock = Any()
     private val latestCam2Jpeg = AtomicReference<ByteArray?>(null)
 
-    private var cam1Pipeline: CameraPipeline? = null
-    private var cam2Pipeline: CameraPipeline? = null
+    @Volatile
+    var cam2Active: Boolean = true
+        private set
+
+    @Volatile
+    private var cam1Pipeline: SourcePipeline? = null
+
+    @Volatile
+    private var cam2Pipeline: SourcePipeline? = null
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
-        stopped.set(false)
+        synchronized(pipelineLock) {
+            stopped.set(false)
 
-        val trimmedCam2 = cam2Url?.trim()?.takeIf { it.isNotEmpty() }
-        if (trimmedCam2 != null) {
-            cam2Pipeline = CameraPipeline(
-                label = "Cam2",
-                streamUrl = trimmedCam2,
-                playbackThreadName = "gocart-rtmp-playback-2",
-                glThreadName = "gocart-gl-grabber-2",
+            val trimmedCam2 = cam2Url?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmedCam2 != null && cam2Active) {
+                cam2Pipeline = createCam2Pipeline(trimmedCam2).also { it.start() }
+            }
+
+            cam1Pipeline = createPipeline(
+                label = "Cam1",
+                rawUrl = cam1Url.trim(),
+                playbackThreadName = "gocart-rtmp-playback",
+                glThreadName = "gocart-gl-grabber",
                 canAcceptFrame = canAcceptFrame,
-                onJpegCaptured = { jpeg -> latestCam2Jpeg.set(jpeg) },
-                onLog = onLog
+                onJpegCaptured = { cam1Jpeg ->
+                    val cam2Jpeg = if (cam2Active && cam2Pipeline != null) {
+                        latestCam2Jpeg.getAndSet(null)
+                    } else {
+                        null
+                    }
+                    onFramePair(cam1Jpeg, cam2Jpeg)
+                }
             ).also { it.start() }
         }
+    }
 
-        cam1Pipeline = CameraPipeline(
-            label = "Cam1",
-            streamUrl = cam1Url.trim(),
-            playbackThreadName = "gocart-rtmp-playback",
-            glThreadName = "gocart-gl-grabber",
-            canAcceptFrame = canAcceptFrame,
-            onJpegCaptured = { cam1Jpeg ->
-                val cam2Jpeg = if (cam2Pipeline != null) latestCam2Jpeg.getAndSet(null) else null
-                onFramePair(cam1Jpeg, cam2Jpeg)
-            },
-            onLog = onLog
-        ).also { it.start() }
+    fun setCam2Active(enabled: Boolean) {
+        synchronized(pipelineLock) {
+            if (cam2Active == enabled) {
+                if (!enabled) latestCam2Jpeg.set(null)
+                return
+            }
+            cam2Active = enabled
+            if (stopped.get() || !started.get()) {
+                if (!enabled) latestCam2Jpeg.set(null)
+                return
+            }
+            val trimmedCam2 = cam2Url?.trim()?.takeIf { it.isNotEmpty() } ?: return
+            if (enabled) {
+                if (cam2Pipeline == null) {
+                    onLog("[Cam2] Resuming Cam 2 pipeline")
+                    cam2Pipeline = createCam2Pipeline(trimmedCam2).also { it.start() }
+                }
+            } else {
+                onLog("[Cam2] Pausing Cam 2 pipeline")
+                cam2Pipeline?.stop()
+                cam2Pipeline = null
+                latestCam2Jpeg.set(null)
+            }
+        }
     }
 
     fun stop() {
         if (!stopped.compareAndSet(false, true)) return
-        cam1Pipeline?.stop()
-        cam1Pipeline = null
-        cam2Pipeline?.stop()
-        cam2Pipeline = null
-        latestCam2Jpeg.set(null)
+        synchronized(pipelineLock) {
+            cam1Pipeline?.stop()
+            cam1Pipeline = null
+            cam2Pipeline?.stop()
+            cam2Pipeline = null
+            latestCam2Jpeg.set(null)
+        }
+    }
+
+    private fun createCam2Pipeline(trimmedCam2Url: String): SourcePipeline =
+        createPipeline(
+            label = "Cam2",
+            rawUrl = trimmedCam2Url,
+            playbackThreadName = "gocart-rtmp-playback-2",
+            glThreadName = "gocart-gl-grabber-2",
+            canAcceptFrame = { canAcceptFrame() && cam2Active },
+            onJpegCaptured = { jpeg ->
+                if (cam2Active) {
+                    latestCam2Jpeg.set(jpeg)
+                } else {
+                    latestCam2Jpeg.set(null)
+                }
+            }
+        )
+
+    private fun createPipeline(
+        label: String,
+        rawUrl: String,
+        playbackThreadName: String,
+        glThreadName: String,
+        canAcceptFrame: () -> Boolean,
+        onJpegCaptured: (ByteArray) -> Unit
+    ): SourcePipeline {
+        val normalizedUrl = RelayConfig.normalizeStreamUrl(rawUrl)
+        val lower = normalizedUrl.lowercase(Locale.US)
+        return when {
+            RelayConfig.isPhoneCameraUrl(normalizedUrl) -> {
+                val facingFront = RelayConfig.isPhoneFrontUrl(normalizedUrl)
+                val source = PhoneCameraSource(
+                    context = context,
+                    label = label,
+                    facingFront = facingFront,
+                    canAcceptFrame = canAcceptFrame,
+                    onJpegCaptured = onJpegCaptured,
+                    onLog = onLog
+                )
+                object : SourcePipeline {
+                    override fun start() = source.start()
+                    override fun stop() = source.stop()
+                }
+            }
+
+            lower.startsWith("http://") || lower.startsWith("https://") -> {
+                val source = HttpMjpegSource(
+                    label = label,
+                    streamUrl = normalizedUrl,
+                    canAcceptFrame = canAcceptFrame,
+                    onJpegCaptured = onJpegCaptured,
+                    onLog = onLog
+                )
+                object : SourcePipeline {
+                    override fun start() = source.start()
+                    override fun stop() = source.stop()
+                }
+            }
+
+            else -> {
+                val useRtsp = lower.startsWith("rtsp://")
+                ExoGlPipeline(
+                    label = label,
+                    streamUrl = normalizedUrl,
+                    useRtsp = useRtsp,
+                    playbackThreadName = playbackThreadName,
+                    glThreadName = glThreadName,
+                    canAcceptFrame = canAcceptFrame,
+                    onJpegCaptured = onJpegCaptured,
+                    onLog = onLog
+                )
+            }
+        }
+    }
+
+    private interface SourcePipeline {
+        fun start()
+        fun stop()
     }
 
     companion object {
@@ -115,15 +235,17 @@ class RtmpFrameGrabber(
         }
     }
 
-    private inner class CameraPipeline(
+    private inner class ExoGlPipeline(
         private val label: String,
         private val streamUrl: String,
+        private val useRtsp: Boolean,
         playbackThreadName: String,
         glThreadName: String,
         private val canAcceptFrame: () -> Boolean,
         private val onJpegCaptured: (ByteArray) -> Unit,
         private val onLog: (String) -> Unit
-    ) {
+    ) : SourcePipeline {
+        private val protoLabel = if (useRtsp) "RTSP" else "RTMP"
         private val playbackThread = HandlerThread(playbackThreadName)
         private val glThread = HandlerThread(glThreadName)
         private lateinit var playbackHandler: Handler
@@ -182,7 +304,7 @@ class RtmpFrameGrabber(
                 position(0)
             }
 
-        fun start() {
+        override fun start() {
             playbackThread.start()
             glThread.start()
             playbackHandler = Handler(playbackThread.looper)
@@ -204,7 +326,7 @@ class RtmpFrameGrabber(
             }
         }
 
-        fun stop() {
+        override fun stop() {
             if (!released.compareAndSet(false, true)) return
             playbackHandler.post {
                 pendingRetryRunnable?.let { playbackHandler.removeCallbacks(it) }
@@ -254,7 +376,7 @@ class RtmpFrameGrabber(
                             } catch (_: Throwable) {
                             }
                         }
-                        onLog("[$label] RTMP stream ready (${videoWidth}x${videoHeight})")
+                        onLog("[$label] $protoLabel stream ready (${videoWidth}x${videoHeight})")
                     } else if (playbackState == Player.STATE_ENDED) {
                         scheduleRetry("stream ended")
                     }
@@ -275,7 +397,7 @@ class RtmpFrameGrabber(
             player = exoPlayer
             exoPlayer.setVideoSurface(surface)
             prepareMediaSource(exoPlayer)
-            onLog("[$label] Connecting RTMP: $streamUrl")
+            onLog("[$label] Connecting $protoLabel: $streamUrl")
         }
 
         private fun prepareMediaSource(exoPlayer: ExoPlayer) {
@@ -290,8 +412,12 @@ class RtmpFrameGrabber(
                 .setUri(streamUrl)
                 .setLiveConfiguration(liveConfig)
                 .build()
-            val mediaSource = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(context))
-                .createMediaSource(mediaItem)
+            val mediaSource = if (useRtsp) {
+                RtspMediaSource.Factory().createMediaSource(mediaItem)
+            } else {
+                ProgressiveMediaSource.Factory(DefaultDataSource.Factory(context))
+                    .createMediaSource(mediaItem)
+            }
             exoPlayer.setMediaSource(mediaSource)
             exoPlayer.playWhenReady = true
             exoPlayer.prepare()
@@ -306,7 +432,7 @@ class RtmpFrameGrabber(
             if (retryIndex < RETRY_DELAYS_MS.lastIndex) {
                 retryIndex += 1
             }
-            onLog("[$label] RTMP $reason; retrying in ${delayMs}ms")
+            onLog("[$label] $protoLabel $reason; retrying in ${delayMs}ms")
             val retryTask = Runnable {
                 pendingRetryRunnable = null
                 if (released.get()) return@Runnable

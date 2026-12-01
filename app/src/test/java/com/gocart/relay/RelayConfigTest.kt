@@ -63,9 +63,77 @@ class RelayConfigTest {
         assertTrue(RelayConfig.validateRtmpUrl("rtmp://127.0.0.1:1935/live"))
         assertTrue(RelayConfig.isValidStreamUrl("rtmps://stream.example.com/live/cam1"))
         assertTrue(RelayConfig.isValidStreamUrl("http://127.0.0.1:8080/cam.mp4"))
+        assertTrue(RelayConfig.isValidStreamUrl("rtsp://192.168.1.50:554/stream1"))
+        assertTrue(RelayConfig.isValidStreamUrl("mjpeg://192.168.1.50:8085/video"))
+        assertTrue(RelayConfig.isValidStreamUrl("phone://back"))
+        assertTrue(RelayConfig.isValidStreamUrl("phone://front"))
+        assertTrue(RelayConfig.isValidStreamUrl("PHONE://BACK"))
+        assertTrue(RelayConfig.isValidStreamUrl("Phone://Front"))
         assertFalse(RelayConfig.validateRtmpUrl(""))
         assertFalse(RelayConfig.isValidStreamUrl("not-a-url"))
         assertFalse(RelayConfig.isValidStreamUrl("ftp://127.0.0.1/live"))
+        assertFalse(RelayConfig.isValidStreamUrl("phone://sideways"))
+        assertFalse(RelayConfig.isValidStreamUrl("phone://back/extra"))
+        assertFalse(RelayConfig.isValidStreamUrl("phone://back:8080"))
+        assertFalse(RelayConfig.isValidStreamUrl("phone://back?x=1"))
+        assertFalse(RelayConfig.isValidStreamUrl("phone://"))
+        assertFalse(RelayConfig.isValidStreamUrl("mjpeg://"))
+        assertFalse(RelayConfig.isValidStreamUrl("mjpeg:///video"))
+    }
+
+    @Test
+    fun streamHelpers_normalizeAndDetectPhoneSourcesAndBeacons() {
+        assertEquals(
+            "http://192.168.43.10:8085/video",
+            RelayConfig.normalizeStreamUrl("mjpeg://192.168.43.10:8085/video")
+        )
+        assertEquals(
+            "http://192.168.43.10:8085/video",
+            RelayConfig.normalizeStreamUrl("  MJPEG://192.168.43.10:8085/video ")
+        )
+        assertEquals("phone://back", RelayConfig.normalizeStreamUrl("PHONE://BACK"))
+        assertEquals("phone://front", RelayConfig.normalizeStreamUrl("Phone://Front/"))
+        assertEquals("rtsp://192.168.1.10:554/ch1", RelayConfig.normalizeStreamUrl(" rtsp://192.168.1.10:554/ch1 "))
+
+        assertTrue(RelayConfig.isPhoneCameraUrl("phone://back"))
+        assertTrue(RelayConfig.isPhoneCameraUrl("PHONE://FRONT"))
+        assertFalse(RelayConfig.isPhoneCameraUrl("phone://sideways"))
+        assertFalse(RelayConfig.isPhoneCameraUrl("http://192.168.1.1:8085/video"))
+        assertFalse(RelayConfig.isPhoneCameraUrl(null))
+        assertFalse(RelayConfig.isPhoneCameraUrl(""))
+
+        assertTrue(RelayConfig.isPhoneFrontUrl("phone://front"))
+        assertTrue(RelayConfig.isPhoneFrontUrl("PHONE://FRONT"))
+        assertFalse(RelayConfig.isPhoneFrontUrl("phone://back"))
+        assertFalse(RelayConfig.isPhoneFrontUrl(null))
+
+        assertTrue(RelayConfig.usesLocalCameraSource("phone://back", null))
+        assertTrue(RelayConfig.usesLocalCameraSource(RelayConfig.DEFAULT_RTMP_URL, "phone://front"))
+        assertFalse(RelayConfig.usesLocalCameraSource(RelayConfig.DEFAULT_RTMP_URL, "http://192.168.43.10:8085/video"))
+        assertFalse(RelayConfig.usesLocalCameraSource("rtsp://192.168.1.50:554/live", "mjpeg://192.168.1.51:8085/video"))
+        assertFalse(RelayConfig.usesLocalCameraSource(null, null))
+
+        assertEquals(
+            "http://192.168.43.10:8085/video",
+            RelayConfig.parseCam2BeaconPayload("GOCART_CAM2 http://192.168.43.10:8085/video")
+        )
+        assertEquals(
+            "http://192.168.43.10:8085/video",
+            RelayConfig.parseCam2BeaconPayload("  GOCART_CAM2  http://192.168.43.10:8085/video\r\n")
+        )
+        assertEquals(
+            "http://10.0.0.5:8085/video",
+            RelayConfig.parseCam2BeaconPayload("GOCART_CAM2 HTTP://10.0.0.5:8085/video")
+        )
+        assertNull(RelayConfig.parseCam2BeaconPayload(""))
+        assertNull(RelayConfig.parseCam2BeaconPayload("OTHER http://192.168.43.10:8085/video"))
+        assertNull(RelayConfig.parseCam2BeaconPayload("GOCART_CAM2_EXTRA http://192.168.43.10:8085/video"))
+        assertNull(RelayConfig.parseCam2BeaconPayload("GOCART_CAM2"))
+        assertNull(RelayConfig.parseCam2BeaconPayload("GOCART_CAM2 http://"))
+        assertNull(RelayConfig.parseCam2BeaconPayload("GOCART_CAM2 http:///video"))
+        assertNull(RelayConfig.parseCam2BeaconPayload("GOCART_CAM2 http://192.168.43.10:99999/video"))
+        assertNull(RelayConfig.parseCam2BeaconPayload("GOCART_CAM2 rtsp://192.168.43.10:554/live"))
+        assertNull(RelayConfig.parseCam2BeaconPayload("GOCART_CAM2 http://192.168.43.10:8085/video extra"))
     }
 
     @Test
@@ -211,6 +279,53 @@ class RelayConfigTest {
             cam2Url = "bad-cam2"
         )
         assertFalse(badCam2.ok)
+
+        val twoPhoneHotspot = RelayConfig.validateStart(
+            bundleLoaded = true,
+            colabUrl = "https://demo.trycloudflare.com/?token=abc",
+            rtmpUrl = "phone://back",
+            cam2Url = "http://192.168.43.10:8085/video"
+        )
+        assertTrue(twoPhoneHotspot.ok)
+
+        val onePhoneUsbPlusBack = RelayConfig.validateStart(
+            bundleLoaded = true,
+            colabUrl = "https://demo.trycloudflare.com/?token=abc",
+            rtmpUrl = RelayConfig.DEFAULT_RTMP_URL,
+            cam2Url = "phone://back"
+        )
+        assertTrue(onePhoneUsbPlusBack.ok)
+
+        val mjpegAndRtsp = RelayConfig.validateStart(
+            bundleLoaded = true,
+            colabUrl = "https://demo.trycloudflare.com/?token=abc",
+            rtmpUrl = "mjpeg://192.168.1.20:8085/video",
+            cam2Url = "rtsp://192.168.1.30:554/ch1"
+        )
+        assertTrue(mjpegAndRtsp.ok)
+
+        val frontCamOnly = RelayConfig.validateStart(
+            bundleLoaded = true,
+            colabUrl = "https://demo.trycloudflare.com/?token=abc",
+            rtmpUrl = "phone://front",
+            cam2Url = null
+        )
+        assertTrue(frontCamOnly.ok)
+
+        val badCam1Phone = RelayConfig.validateStart(
+            bundleLoaded = true,
+            colabUrl = "https://demo.trycloudflare.com/?token=abc",
+            rtmpUrl = "phone://sideways"
+        )
+        assertFalse(badCam1Phone.ok)
+
+        val badCam2Phone = RelayConfig.validateStart(
+            bundleLoaded = true,
+            colabUrl = "https://demo.trycloudflare.com/?token=abc",
+            rtmpUrl = "phone://back",
+            cam2Url = "phone://sideways"
+        )
+        assertFalse(badCam2Phone.ok)
     }
 
     @Test

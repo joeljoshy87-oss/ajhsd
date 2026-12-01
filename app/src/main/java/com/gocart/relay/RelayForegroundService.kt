@@ -1,5 +1,6 @@
 package com.gocart.relay
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -71,12 +73,17 @@ class RelayForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_START -> {
-                startForegroundCompat(buildNotification(RelayStateRepository.uiState.value))
                 val colabUrl = intent.getStringExtra(EXTRA_COLAB_URL).orEmpty().trim()
                 val rtmpUrl = intent.getStringExtra(EXTRA_RTMP_URL).orEmpty().trim()
                 val cam2Url = intent.getStringExtra(EXTRA_CAM2_URL)?.trim()?.takeIf { it.isNotEmpty() }
                 val espUrl = intent.getStringExtra(EXTRA_ESP_URL)?.trim()?.takeIf { it.isNotEmpty() }
                 val explicitBundle = intent.getStringExtra(EXTRA_BUNDLE_DIR)?.trim()?.takeIf { it.isNotEmpty() }
+                val hasCameraPerm = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.CAMERA
+                ) == PackageManager.PERMISSION_GRANTED
+                val includeCamera = RelayConfig.usesLocalCameraSource(rtmpUrl, cam2Url) && hasCameraPerm
+                startForegroundCompat(buildNotification(RelayStateRepository.uiState.value), includeCamera)
                 workerExecutor.execute {
                     startRelayPipeline(colabUrl, rtmpUrl, cam2Url, espUrl, explicitBundle)
                 }
@@ -175,7 +182,24 @@ class RelayForegroundService : Service() {
         }
 
         if (colabUrl.isEmpty() || rtmpUrl.isEmpty()) {
-            val msg = "[Error] Colab URL and RTMP URL are required."
+            val msg = "[Error] Colab URL and Cam 1 URL are required."
+            RelayStateRepository.appendLog(msg)
+            RelayStateRepository.update {
+                it.copy(
+                    isRunning = false,
+                    isWsConnected = false,
+                    status = RelayStatus.ERROR,
+                    lastEventMessage = msg
+                )
+            }
+            stopSelfCompat()
+            return
+        }
+
+        if (RelayConfig.usesLocalCameraSource(rtmpUrl, cam2Url) &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
+        ) {
+            val msg = "[Error] Camera permission is required for phone:// camera source."
             RelayStateRepository.appendLog(msg)
             RelayStateRepository.update {
                 it.copy(
@@ -472,7 +496,11 @@ class RelayForegroundService : Service() {
         )
     }
 
-    private fun startFrameGrabberIfStoppedLocked(rtmpUrl: String, cam2Url: String?): Boolean {
+    private fun startFrameGrabberIfStoppedLocked(
+        rtmpUrl: String,
+        cam2Url: String?,
+        initialCam2Active: Boolean = true
+    ): Boolean {
         val grabber = synchronized(grabberLock) {
             if (!relayActive.get() || frameGrabber != null) {
                 return false
@@ -481,6 +509,7 @@ class RelayForegroundService : Service() {
             frameGrabber = nextGrabber
             nextGrabber
         }
+        grabber.setCam2Active(initialCam2Active)
         grabber.start()
         return true
     }
@@ -713,14 +742,24 @@ class RelayForegroundService : Service() {
                     )
                 }
                 val useCam1 = parsedModalities["use_cam1"] ?: true
+                val useCam2 = parsedModalities["use_cam2"] ?: true
                 if (!useCam1) {
                     if (stopFrameGrabberLocked()) {
-                        RelayStateRepository.appendLog("[Cam1] Paused RTMP grabber (use_cam1=false)")
+                        RelayStateRepository.appendLog("[Cam1] Paused frame grabber (use_cam1=false)")
                     }
                 } else if (relayActive.get()) {
                     val rtmp = activeRtmpUrl
-                    if (!rtmp.isNullOrBlank() && startFrameGrabberIfStoppedLocked(rtmp, activeCam2Url)) {
-                        RelayStateRepository.appendLog("[Cam1] Resumed RTMP grabber (use_cam1=true)")
+                    if (!rtmp.isNullOrBlank()) {
+                        val resumed = startFrameGrabberIfStoppedLocked(
+                            rtmpUrl = rtmp,
+                            cam2Url = activeCam2Url,
+                            initialCam2Active = useCam2
+                        )
+                        if (resumed) {
+                            RelayStateRepository.appendLog("[Cam1] Resumed frame grabber (use_cam1=true)")
+                        } else {
+                            synchronized(grabberLock) { frameGrabber }?.setCam2Active(useCam2)
+                        }
                     }
                 }
             }
@@ -794,8 +833,16 @@ class RelayForegroundService : Service() {
         }
     }
 
-    private fun startForegroundCompat(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+    private fun startForegroundCompat(notification: Notification, includeCamera: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val fgType = if (includeCamera) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+            }
+            startForeground(NOTIF_ID, notification, fgType)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(
                 NOTIF_ID,
                 notification,

@@ -70,8 +70,10 @@ chaquopy {
 }
 
 dependencies {
+    implementation(project(":camlib"))
     implementation("androidx.media3:media3-exoplayer:1.9.2")
     implementation("androidx.media3:media3-datasource-rtmp:1.9.2")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.9.2")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.core:core-ktx:1.15.0")

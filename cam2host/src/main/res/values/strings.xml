@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">GoCart Cam2 Host</string>
+    <string name="header_title">GoCart Cam2 Host</string>
+    <string name="header_subtitle">Connect to Phone 1 Hotspot and tap START CAM 2</string>
+    <string name="status_idle">IDLE</string>
+    <string name="status_starting">STARTING</string>
+    <string name="status_streaming">LIVE</string>
+    <string name="label_stream_url">STREAM URL (AUTO-DISCOVERED ON PORT 8889)</string>
+    <string name="url_placeholder">http://&lt;waiting-for-wifi&gt;:8085/video</string>
+    <string name="metrics_default">0 clients  |  0.0 fps</string>
+    <string name="label_camera_facing">Camera Lens</string>
+    <string name="switch_front_camera">Use Front Camera (Selfie)</string>
+    <string name="lens_back">Back Camera</string>
+    <string name="lens_front">Front Camera</string>
+    <string name="btn_start_cam2">START CAM 2</string>
+    <string name="btn_stop_cam2">STOP CAM 2</string>
+    <string name="logs_empty">Ready. Connect to Phone 1 Wi-Fi Hotspot, then tap START CAM 2.</string>
+</resources>

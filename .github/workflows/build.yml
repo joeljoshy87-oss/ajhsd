@@ -66,3 +66,14 @@ jobs:
           name: gocart-relay-debug
           path: ${{ steps.project.outputs.dir }}/gocart-relay-debug.apk
           if-no-files-found: error
+
+      - name: Stage Cam2 Host debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: cp cam2host/build/outputs/apk/debug/cam2host-debug.apk gocart-cam2-host-debug.apk
+
+      - name: Upload Cam2 Host debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gocart-cam2-host-debug
+          path: ${{ steps.project.outputs.dir }}/gocart-cam2-host-debug.apk
+          if-no-files-found: error

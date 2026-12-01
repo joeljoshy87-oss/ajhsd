@@ -18,4 +18,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "GoCartRelay"
-include(":app")
+include(":camlib", ":app", ":cam2host")

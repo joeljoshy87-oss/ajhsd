@@ -1,0 +1,37 @@
+package com.gocart.cam2host
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Test
+
+class Cam2HostUiStateTest {
+
+    @Test
+    fun formatStreamUrl_formatsValidLanIp() {
+        assertEquals(
+            "http://192.168.43.15:8085/video",
+            Cam2HostService.formatStreamUrl("192.168.43.15", 8085),
+        )
+        assertEquals(
+            "http://192.168.43.15:8085/video",
+            Cam2HostService.formatStreamUrl("  192.168.43.15  ", 8085),
+        )
+    }
+
+    @Test
+    fun formatStreamUrl_blankOrNullReturnsEmpty() {
+        assertEquals("", Cam2HostService.formatStreamUrl(null, 8085))
+        assertEquals("", Cam2HostService.formatStreamUrl("   ", 8085))
+    }
+
+    @Test
+    fun defaultUiState_hasExpectedIdleDefaults() {
+        val state = Cam2HostUiState()
+        assertFalse(state.running)
+        assertFalse(state.facingFront)
+        assertEquals(0, state.clients)
+        assertEquals(0.0, state.fps, 1e-6)
+        assertEquals("IDLE", state.statusText)
+        assertEquals("", state.url)
+    }
+}

@@ -7,11 +7,12 @@
     <string name="bundle_ready">Bundle: ready</string>
     <string name="bundle_not_loaded">Not loaded</string>
     <string name="hint_colab_url">Colab Link (https://.../?token=... or wss://...)</string>
-    <string name="hint_rtmp_url">RTMP Link</string>
+    <string name="hint_rtmp_url">Cam 1 (rtmp://..., phone://back, or http://...)</string>
     <string name="default_rtmp_url">rtmp://127.0.0.1:1935/live</string>
-    <string name="toggle_cam2_show">+ Optional Cam 2</string>
-    <string name="toggle_cam2_hide">- Optional Cam 2</string>
-    <string name="hint_cam2_url">Optional Cam 2 RTMP Link</string>
+    <string name="toggle_cam2_show">+ Optional Cam 2 (Phone / HTTP / RTMP)</string>
+    <string name="toggle_cam2_hide">- Optional Cam 2 (Phone / HTTP / RTMP)</string>
+    <string name="hint_cam2_url">Cam 2 (http://...:8085/video, phone://back, or rtmp://...)</string>
+    <string name="btn_cam_pick">Pick</string>
     <string name="toggle_esp_show">+ Optional ESP (Wi-Fi / BT)</string>
     <string name="toggle_esp_hide">- Optional ESP (Wi-Fi / BT)</string>
     <string name="esp_status_off">ESP: OFF</string>
