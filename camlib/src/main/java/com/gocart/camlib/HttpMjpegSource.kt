@@ -17,8 +17,10 @@ class HttpMjpegSource(
     private val streamUrl: String,
     private val canAcceptFrame: () -> Boolean = { true },
     private val onJpegCaptured: (ByteArray) -> Unit,
-    private val onLog: (String) -> Unit = {}
+    private val onLog: (String) -> Unit = {},
+    maxFps: Int = 30
 ) {
+    private val captureIntervalMs: Long = CameraFrameUtils.captureIntervalMsForFps(maxFps)
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
 
@@ -92,7 +94,7 @@ class HttpMjpegSource(
                     retryIndex = 0
                     if (rawBytes != null && !stopped.get()) {
                         val nowMs = SystemClock.elapsedRealtime()
-                        if ((nowMs - lastCaptureMs) >= CameraFrameUtils.MIN_CAPTURE_INTERVAL_MS &&
+                        if ((nowMs - lastCaptureMs) >= captureIntervalMs &&
                             canAcceptFrame()
                         ) {
                             lastCaptureMs = nowMs
@@ -107,7 +109,7 @@ class HttpMjpegSource(
                             }
                         }
                     }
-                    sleepQuietly(CameraFrameUtils.MIN_CAPTURE_INTERVAL_MS)
+                    sleepQuietly(captureIntervalMs)
                 } else {
                     if (!loggedStreamStart) {
                         onLog("[$label] Connected to MJPEG stream $streamUrl")
@@ -191,7 +193,7 @@ class HttpMjpegSource(
                     onFrameSeen()
 
                     val nowMs = SystemClock.elapsedRealtime()
-                    if ((nowMs - lastCaptureMs) >= CameraFrameUtils.MIN_CAPTURE_INTERVAL_MS &&
+                    if ((nowMs - lastCaptureMs) >= captureIntervalMs &&
                         canAcceptFrame()
                     ) {
                         lastCaptureMs = nowMs

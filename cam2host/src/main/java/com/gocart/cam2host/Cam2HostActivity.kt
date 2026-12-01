@@ -21,6 +21,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.gocart.cam2host.databinding.ActivityCam2HostBinding
+import com.gocart.camlib.CameraFrameUtils
 import com.gocart.camlib.LanBeacon
 import com.gocart.camlib.MjpegCameraServer
 import kotlinx.coroutines.launch
@@ -69,8 +70,12 @@ class Cam2HostActivity : AppCompatActivity() {
         applyEdgeToEdgeInsets()
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val savedFacingFront = prefs.getBoolean(KEY_FACING_FRONT, false)
+        val savedTargetFps = Cam2HostService.normalizeTargetFps(
+            prefs.getInt(KEY_TARGET_FPS, CameraFrameUtils.DEFAULT_TARGET_FPS),
+        )
         if (!Cam2HostService.uiState.value.running) {
             Cam2HostService.setFacingFront(this, savedFacingFront)
+            Cam2HostService.setTargetFps(this, savedTargetFps)
         }
 
         bindListeners()
@@ -111,6 +116,19 @@ class Cam2HostActivity : AppCompatActivity() {
             Cam2HostService.setFacingFront(this, isChecked)
         }
 
+        val fpsButtons = listOf(
+            12 to binding.btnFps12,
+            20 to binding.btnFps20,
+            24 to binding.btnFps24,
+            30 to binding.btnFps30,
+        )
+        for ((fpsVal, btn) in fpsButtons) {
+            btn.setOnClickListener {
+                prefs.edit().putInt(KEY_TARGET_FPS, fpsVal).apply()
+                Cam2HostService.setTargetFps(this, fpsVal)
+            }
+        }
+
         binding.btnStartStop.setOnClickListener {
             if (Cam2HostService.uiState.value.running) {
                 Cam2HostService.stopHost(this)
@@ -139,6 +157,19 @@ class Cam2HostActivity : AppCompatActivity() {
         binding.tvCameraLens.text = getString(
             if (state.facingFront) R.string.lens_front else R.string.lens_back,
         )
+
+        val fpsButtons = listOf(
+            12 to binding.btnFps12,
+            20 to binding.btnFps20,
+            24 to binding.btnFps24,
+            30 to binding.btnFps30,
+        )
+        for ((fpsVal, btn) in fpsButtons) {
+            val active = state.targetFps == fpsVal
+            btn.backgroundTintList = ColorStateList.valueOf(
+                if (active) COLOR_GREEN else COLOR_SURFACE_PILL,
+            )
+        }
 
         binding.tvStatusPill.text = state.statusText
         val pillColor = when {
@@ -208,13 +239,18 @@ class Cam2HostActivity : AppCompatActivity() {
 
     private fun startCam2Service() {
         val facingFront = binding.switchFrontCamera.isChecked
-        prefs.edit().putBoolean(KEY_FACING_FRONT, facingFront).apply()
-        Cam2HostService.startHost(this, facingFront)
+        val targetFps = Cam2HostService.uiState.value.targetFps
+        prefs.edit()
+            .putBoolean(KEY_FACING_FRONT, facingFront)
+            .putInt(KEY_TARGET_FPS, targetFps)
+            .apply()
+        Cam2HostService.startHost(this, facingFront, targetFps)
     }
 
     companion object {
         private const val PREFS_NAME = "cam2_host_prefs"
         private const val KEY_FACING_FRONT = "facing_front"
+        private const val KEY_TARGET_FPS = "target_fps"
 
         private val COLOR_GREEN = Color.parseColor("#238636")
         private val COLOR_RED = Color.parseColor("#DA3633")

@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.gocart.camlib.CameraFrameUtils
 import com.gocart.camlib.LanBeacon
 import com.gocart.camlib.MjpegCameraServer
 import com.gocart.camlib.PhoneCameraSource
@@ -42,6 +43,7 @@ data class Cam2HostUiState(
     val fps: Double = 0.0,
     val clients: Int = 0,
     val facingFront: Boolean = false,
+    val targetFps: Int = CameraFrameUtils.DEFAULT_TARGET_FPS,
     val statusText: String = "IDLE",
     val logs: List<String> = emptyList(),
 )
@@ -76,15 +78,19 @@ class Cam2HostService : Service() {
                     EXTRA_FACING_FRONT,
                     _uiState.value.facingFront,
                 )
+                val targetFps = normalizeTargetFps(
+                    intent.getIntExtra(EXTRA_TARGET_FPS, _uiState.value.targetFps),
+                )
                 _uiState.update {
                     it.copy(
                         facingFront = facingFront,
+                        targetFps = targetFps,
                         statusText = "STARTING",
                     )
                 }
                 startForegroundCompat(buildNotification(_uiState.value))
                 workerExecutor.execute {
-                    startStreaming(facingFront)
+                    startStreaming(facingFront, targetFps)
                 }
             }
 
@@ -93,7 +99,19 @@ class Cam2HostService : Service() {
                 _uiState.update { it.copy(facingFront = facingFront) }
                 if (runningFlag.get()) {
                     workerExecutor.execute {
-                        switchCameraFacing(facingFront)
+                        reconfigureCamera(facingFront, _uiState.value.targetFps)
+                    }
+                }
+            }
+
+            ACTION_SET_FPS -> {
+                val targetFps = normalizeTargetFps(
+                    intent.getIntExtra(EXTRA_TARGET_FPS, CameraFrameUtils.DEFAULT_TARGET_FPS),
+                )
+                _uiState.update { it.copy(targetFps = targetFps) }
+                if (runningFlag.get()) {
+                    workerExecutor.execute {
+                        reconfigureCamera(_uiState.value.facingFront, targetFps)
                     }
                 }
             }
@@ -130,7 +148,7 @@ class Cam2HostService : Service() {
         super.onDestroy()
     }
 
-    private fun startStreaming(facingFront: Boolean) {
+    private fun startStreaming(facingFront: Boolean, targetFps: Int) {
         synchronized(pipelineLock) {
             teardownPipelineLocked()
         }
@@ -155,7 +173,7 @@ class Cam2HostService : Service() {
             return
         }
 
-        val camera = createCameraSource(facingFront, server)
+        val camera = createCameraSource(facingFront, targetFps, server)
         val beacon = LanBeacon.BeaconBroadcaster(
             context = this,
             port = LanBeacon.DEFAULT_BEACON_PORT,
@@ -188,16 +206,16 @@ class Cam2HostService : Service() {
             )
         }
         appendLog(
-            "[Cam2Host] Started (${if (facingFront) "front" else "back"} camera) " +
+            "[Cam2Host] Started (${if (facingFront) "front" else "back"} camera @ ${targetFps}fps) " +
                 if (streamUrl.isNotEmpty()) streamUrl else "(waiting for Wi-Fi IP)",
         )
         updateNotification(force = true)
         startStatsLoop()
     }
 
-    private fun switchCameraFacing(facingFront: Boolean) {
+    private fun reconfigureCamera(facingFront: Boolean, targetFps: Int) {
         if (!runningFlag.get()) {
-            _uiState.update { it.copy(facingFront = facingFront) }
+            _uiState.update { it.copy(facingFront = facingFront, targetFps = targetFps) }
             return
         }
         val server: MjpegCameraServer?
@@ -213,7 +231,7 @@ class Cam2HostService : Service() {
         }
         if (server == null || !runningFlag.get()) return
 
-        val nextCamera = createCameraSource(facingFront, server)
+        val nextCamera = createCameraSource(facingFront, targetFps, server)
         synchronized(pipelineLock) {
             if (!runningFlag.get()) return
             cameraSource = nextCamera
@@ -221,8 +239,8 @@ class Cam2HostService : Service() {
         frameCounter.set(0)
         lastStatsMs = SystemClock.elapsedRealtime()
         nextCamera.start()
-        _uiState.update { it.copy(facingFront = facingFront) }
-        appendLog("[Cam2Host] Switched to ${if (facingFront) "Front" else "Back"} camera")
+        _uiState.update { it.copy(facingFront = facingFront, targetFps = targetFps) }
+        appendLog("[Cam2Host] Camera -> ${if (facingFront) "Front" else "Back"} @ ${targetFps}fps")
         updateNotification(force = true)
     }
 
@@ -249,6 +267,7 @@ class Cam2HostService : Service() {
 
     private fun createCameraSource(
         facingFront: Boolean,
+        targetFps: Int,
         server: MjpegCameraServer,
     ): PhoneCameraSource {
         return PhoneCameraSource(
@@ -261,6 +280,7 @@ class Cam2HostService : Service() {
                 server.updateFrame(jpeg)
             },
             onLog = { msg -> appendLog(msg) },
+            targetFps = targetFps,
         )
     }
 
@@ -435,8 +455,15 @@ class Cam2HostService : Service() {
         const val ACTION_START = "com.gocart.cam2host.action.START"
         const val ACTION_STOP = "com.gocart.cam2host.action.STOP"
         const val ACTION_SET_FACING = "com.gocart.cam2host.action.SET_FACING"
+        const val ACTION_SET_FPS = "com.gocart.cam2host.action.SET_FPS"
 
         const val EXTRA_FACING_FRONT = "extra_facing_front"
+        const val EXTRA_TARGET_FPS = "extra_target_fps"
+
+        val ALLOWED_TARGET_FPS = listOf(12, 20, 24, 30)
+
+        fun normalizeTargetFps(fps: Int): Int =
+            if (fps in ALLOWED_TARGET_FPS) fps else CameraFrameUtils.DEFAULT_TARGET_FPS
 
         private const val STATS_INTERVAL_MS = 500L
         private const val NOTIF_UPDATE_INTERVAL_MS = 1500L
@@ -463,10 +490,15 @@ class Cam2HostService : Service() {
             }
         }
 
-        fun startHost(context: Context, facingFront: Boolean) {
+        fun startHost(
+            context: Context,
+            facingFront: Boolean,
+            targetFps: Int = CameraFrameUtils.DEFAULT_TARGET_FPS,
+        ) {
             val intent = Intent(context, Cam2HostService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_FACING_FRONT, facingFront)
+                putExtra(EXTRA_TARGET_FPS, normalizeTargetFps(targetFps))
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -488,6 +520,18 @@ class Cam2HostService : Service() {
                 val intent = Intent(context, Cam2HostService::class.java).apply {
                     action = ACTION_SET_FACING
                     putExtra(EXTRA_FACING_FRONT, facingFront)
+                }
+                context.startService(intent)
+            }
+        }
+
+        fun setTargetFps(context: Context, targetFps: Int) {
+            val norm = normalizeTargetFps(targetFps)
+            _uiState.update { it.copy(targetFps = norm) }
+            if (runningFlag.get()) {
+                val intent = Intent(context, Cam2HostService::class.java).apply {
+                    action = ACTION_SET_FPS
+                    putExtra(EXTRA_TARGET_FPS, norm)
                 }
                 context.startService(intent)
             }

@@ -204,4 +204,77 @@ class CameraFrameUtilsTest {
         assertNull(CameraFrameUtils.parseCam2BeaconPayload("GOCART_CAM2 http://192.168.1.2:abc/video"))
         assertNull(CameraFrameUtils.parseCam2BeaconPayload("GOCART_CAM2 http://192.168.1.2:8085/video extra"))
     }
+
+    @Test
+    fun captureIntervalMsForFps_clampsAndMapsCleanly() {
+        assertEquals(83L, CameraFrameUtils.captureIntervalMsForFps(12))
+        assertEquals(50L, CameraFrameUtils.captureIntervalMsForFps(20))
+        assertEquals(41L, CameraFrameUtils.captureIntervalMsForFps(24))
+        assertEquals(33L, CameraFrameUtils.captureIntervalMsForFps(30))
+        assertEquals(33L, CameraFrameUtils.captureIntervalMsForFps(60))
+        assertEquals(200L, CameraFrameUtils.captureIntervalMsForFps(1))
+    }
+
+    @Test
+    fun rotateNv21_rotates90_180_270PreservingPixels() {
+        // 4x2 even NV21 buffer: Y has 8 bytes (row-major 4x2), VU has 4 bytes (2x1 chroma pairs)
+        val src = byteArrayOf(
+            10, 11, 12, 13,
+            20, 21, 22, 23,
+            100, 101, 110, 111
+        )
+
+        val (r0, w0, h0) = CameraFrameUtils.rotateNv21(src, 4, 2, 0)
+        assertEquals(4, w0)
+        assertEquals(2, h0)
+        assertArrayEquals(src, r0)
+
+        // 90 deg CW -> 2x4:
+        // row 0: 20, 10
+        // row 1: 21, 11
+        // row 2: 22, 12
+        // row 3: 23, 13
+        // UV 1x2: (100, 101), (110, 111)
+        val (r90, w90, h90) = CameraFrameUtils.rotateNv21(src, 4, 2, 90)
+        assertEquals(2, w90)
+        assertEquals(4, h90)
+        assertArrayEquals(
+            byteArrayOf(
+                20, 10,
+                21, 11,
+                22, 12,
+                23, 13,
+                100, 101,
+                110, 111
+            ),
+            r90
+        )
+
+        val (r180, w180, h180) = CameraFrameUtils.rotateNv21(src, 4, 2, 180)
+        assertEquals(4, w180)
+        assertEquals(2, h180)
+        assertArrayEquals(
+            byteArrayOf(
+                23, 22, 21, 20,
+                13, 12, 11, 10,
+                110, 111, 100, 101
+            ),
+            r180
+        )
+
+        val (r270, w270, h270) = CameraFrameUtils.rotateNv21(src, 4, 2, 270)
+        assertEquals(2, w270)
+        assertEquals(4, h270)
+        assertArrayEquals(
+            byteArrayOf(
+                13, 23,
+                12, 22,
+                11, 21,
+                10, 20,
+                110, 111,
+                100, 101
+            ),
+            r270
+        )
+    }
 }

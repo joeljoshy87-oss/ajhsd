@@ -29,9 +29,19 @@ class Cam2HostUiStateTest {
         val state = Cam2HostUiState()
         assertFalse(state.running)
         assertFalse(state.facingFront)
+        assertEquals(24, state.targetFps)
         assertEquals(0, state.clients)
         assertEquals(0.0, state.fps, 1e-6)
         assertEquals("IDLE", state.statusText)
         assertEquals("", state.url)
+    }
+
+    @Test
+    fun normalizeTargetFps_acceptsAllowedValuesAndDefaultsOtherwise() {
+        assertEquals(12, Cam2HostService.normalizeTargetFps(12))
+        assertEquals(20, Cam2HostService.normalizeTargetFps(20))
+        assertEquals(24, Cam2HostService.normalizeTargetFps(24))
+        assertEquals(30, Cam2HostService.normalizeTargetFps(30))
+        assertEquals(24, Cam2HostService.normalizeTargetFps(99))
     }
 }

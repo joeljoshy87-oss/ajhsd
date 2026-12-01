@@ -17,6 +17,7 @@ import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Range
 import android.util.Size
 import android.view.Display
 import android.view.Surface
@@ -36,8 +37,10 @@ class PhoneCameraSource(
     private val facingFront: Boolean = false,
     private val canAcceptFrame: () -> Boolean = { true },
     private val onJpegCaptured: (ByteArray) -> Unit,
-    private val onLog: (String) -> Unit = {}
+    private val onLog: (String) -> Unit = {},
+    private val targetFps: Int = CameraFrameUtils.DEFAULT_TARGET_FPS
 ) {
+    private val captureIntervalMs: Long = CameraFrameUtils.captureIntervalMsForFps(targetFps)
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
     private val stateLock = Any()
@@ -56,6 +59,9 @@ class PhoneCameraSource(
 
     @Volatile
     private var supportedAfModes: IntArray = IntArray(0)
+
+    @Volatile
+    private var selectedFpsRange: Range<Int>? = null
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -170,6 +176,10 @@ class PhoneCameraSource(
         )
         supportedAfModes =
             chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        selectedFpsRange = chooseAeFpsRange(
+            chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES),
+            targetFps
+        )
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val outputSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)
@@ -191,7 +201,7 @@ class PhoneCameraSource(
             try {
                 if (stopped.get()) return@setOnImageAvailableListener
                 val nowMs = SystemClock.elapsedRealtime()
-                if ((nowMs - lastCaptureMs) < CameraFrameUtils.MIN_CAPTURE_INTERVAL_MS) {
+                if ((nowMs - lastCaptureMs) < captureIntervalMs) {
                     return@setOnImageAvailableListener
                 }
                 if (!canAcceptFrame()) {
@@ -328,8 +338,12 @@ class PhoneCameraSource(
                                 CaptureRequest.CONTROL_AE_MODE,
                                 CameraMetadata.CONTROL_AE_MODE_ON
                             )
+                            selectedFpsRange?.let { fpsRange ->
+                                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                            }
                             session.setRepeatingRequest(builder.build(), null, camHandler)
-                            onLog("[$label] Camera2 capture active")
+                            val rangeMsg = selectedFpsRange?.let { " range=${it.lower}..${it.upper}" }.orEmpty()
+                            onLog("[$label] Camera2 capture active (target=${targetFps}fps$rangeMsg)")
                         } catch (exc: Exception) {
                             if (!stopped.get()) {
                                 onLog("[$label] Capture request failed: ${exc.message}")
@@ -365,6 +379,19 @@ class PhoneCameraSource(
         } catch (_: Exception) {
             0
         }
+    }
+
+    private fun chooseAeFpsRange(ranges: Array<Range<Int>>?, desiredFps: Int): Range<Int>? {
+        if (ranges == null || ranges.isEmpty()) return null
+        val target = desiredFps.coerceIn(5, 30)
+        val covering = ranges.filter { it.upper >= target }
+        val pool = if (covering.isNotEmpty()) covering else ranges.toList()
+        return pool.minWithOrNull(
+            compareBy<Range<Int>>(
+                { abs(it.upper - target) },
+                { -it.lower }
+            )
+        )
     }
 
     private fun chooseCaptureSize(sizes: Array<Size>?): Size {

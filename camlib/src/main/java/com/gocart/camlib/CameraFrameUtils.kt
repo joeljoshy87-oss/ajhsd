@@ -34,8 +34,14 @@ data class MjpegExtractResult(
 object CameraFrameUtils {
     const val MAX_EDGE_PX = 640
     const val JPEG_QUALITY = 60
-    const val MIN_CAPTURE_INTERVAL_MS = 83L
+    const val DEFAULT_TARGET_FPS = 24
+    const val MIN_CAPTURE_INTERVAL_MS = 41L
     const val BEACON_PREFIX = "GOCART_CAM2 "
+
+    fun captureIntervalMsForFps(targetFps: Int): Long {
+        val clamped = targetFps.coerceIn(5, 30)
+        return (1000L / clamped.toLong()).coerceAtLeast(33L)
+    }
 
     private const val JPEG_SOI_0 = 0xFF.toByte()
     private const val JPEG_SOI_1 = 0xD8.toByte()
@@ -263,7 +269,108 @@ object CameraFrameUtils {
     }
 
     /**
+     * Rotates an even-dimensioned `NV21` (`Y` followed by interleaved `VU`) buffer clockwise by
+     * `0`, `90`, `180`, or `270` degrees in a single byte pass to avoid double-JPEG re-encoding.
+     */
+    fun rotateNv21(
+        nv21: ByteArray,
+        width: Int,
+        height: Int,
+        rotationDeg: Int
+    ): Triple<ByteArray, Int, Int> {
+        require(width > 0 && height > 0) { "width and height must be positive" }
+        val normRot = ((rotationDeg % 360) + 360) % 360
+        if (normRot == 0) {
+            return Triple(nv21, width, height)
+        }
+        require(width % 2 == 0 && height % 2 == 0) {
+            "NV21 rotation requires even dimensions, got ${width}x$height"
+        }
+
+        val ySize = width * height
+        val uvWidth = width / 2
+        val uvHeight = height / 2
+        val expectedSize = ySize + uvWidth * uvHeight * 2
+        require(nv21.size >= expectedSize) {
+            "NV21 buffer too small for ${width}x$height: ${nv21.size} < $expectedSize"
+        }
+
+        val outW = if (normRot == 90 || normRot == 270) height else width
+        val outH = if (normRot == 90 || normRot == 270) width else height
+        val out = ByteArray(expectedSize)
+
+        when (normRot) {
+            90 -> {
+                for (y in 0 until height) {
+                    val srcRow = y * width
+                    val dstCol = height - 1 - y
+                    for (x in 0 until width) {
+                        out[x * outW + dstCol] = nv21[srcRow + x]
+                    }
+                }
+                val outUvW = outW / 2
+                for (uy in 0 until uvHeight) {
+                    val srcUvRow = ySize + uy * width
+                    val dstUvCol = uvHeight - 1 - uy
+                    for (ux in 0 until uvWidth) {
+                        val srcIdx = srcUvRow + ux * 2
+                        val dstIdx = ySize + (ux * outUvW + dstUvCol) * 2
+                        out[dstIdx] = nv21[srcIdx]
+                        out[dstIdx + 1] = nv21[srcIdx + 1]
+                    }
+                }
+            }
+
+            180 -> {
+                for (y in 0 until height) {
+                    val srcRow = y * width
+                    val dstRow = (height - 1 - y) * outW
+                    for (x in 0 until width) {
+                        out[dstRow + (width - 1 - x)] = nv21[srcRow + x]
+                    }
+                }
+                val outUvW = outW / 2
+                for (uy in 0 until uvHeight) {
+                    val srcUvRow = ySize + uy * width
+                    val dstUvRow = ySize + (uvHeight - 1 - uy) * outUvW * 2
+                    for (ux in 0 until uvWidth) {
+                        val srcIdx = srcUvRow + ux * 2
+                        val dstIdx = dstUvRow + (uvWidth - 1 - ux) * 2
+                        out[dstIdx] = nv21[srcIdx]
+                        out[dstIdx + 1] = nv21[srcIdx + 1]
+                    }
+                }
+            }
+
+            270 -> {
+                for (y in 0 until height) {
+                    val srcRow = y * width
+                    for (x in 0 until width) {
+                        val dstRow = (width - 1 - x) * outW
+                        out[dstRow + y] = nv21[srcRow + x]
+                    }
+                }
+                val outUvW = outW / 2
+                for (uy in 0 until uvHeight) {
+                    val srcUvRow = ySize + uy * width
+                    for (ux in 0 until uvWidth) {
+                        val srcIdx = srcUvRow + ux * 2
+                        val dstRow = ySize + (uvWidth - 1 - ux) * outUvW * 2
+                        val dstIdx = dstRow + uy * 2
+                        out[dstIdx] = nv21[srcIdx]
+                        out[dstIdx + 1] = nv21[srcIdx + 1]
+                    }
+                }
+            }
+
+            else -> return Triple(nv21, width, height)
+        }
+        return Triple(out, outW, outH)
+    }
+
+    /**
      * Compresses an [nv21] frame of [width]x[height] into a scaled & rotated JPEG.
+     * Rotates the NV21 bytes before encoding when possible so only a single JPEG pass runs.
      */
     fun nv21ToJpeg(
         nv21: ByteArray,
@@ -275,17 +382,27 @@ object CameraFrameUtils {
     ): ByteArray? {
         if (width <= 0 || height <= 0 || nv21.isEmpty()) return null
         val safeQuality = quality.coerceIn(1, 100)
+        val safeMax = maxOf(1, maxEdge)
         val normRot = ((rotationDeg % 360) + 360) % 360
-        val needsTransform = normRot != 0 || maxOf(width, height) > maxOf(1, maxEdge)
-        val intermediateQuality = if (needsTransform) maxOf(safeQuality, 85) else safeQuality
+
+        val canRotateNv21 = normRot != 0 && width % 2 == 0 && height % 2 == 0
+        val (encNv21, encW, encH) = if (canRotateNv21) {
+            rotateNv21(nv21, width, height, normRot)
+        } else {
+            Triple(nv21, width, height)
+        }
+
+        val remainingRot = if (canRotateNv21) 0 else normRot
+        val needsPostTransform = remainingRot != 0 || maxOf(encW, encH) > safeMax
+        val encodeQuality = if (needsPostTransform) maxOf(safeQuality, 85) else safeQuality
 
         val baos = ByteArrayOutputStream(48 * 1024)
-        val ok = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-            .compressToJpeg(Rect(0, 0, width, height), intermediateQuality, baos)
+        val ok = YuvImage(encNv21, ImageFormat.NV21, encW, encH, null)
+            .compressToJpeg(Rect(0, 0, encW, encH), encodeQuality, baos)
         if (!ok) return null
         val rawJpeg = baos.toByteArray()
-        return if (needsTransform) {
-            scaleAndRotateJpeg(rawJpeg, maxEdge = maxEdge, quality = safeQuality, rotationDeg = normRot)
+        return if (needsPostTransform) {
+            scaleAndRotateJpeg(rawJpeg, maxEdge = safeMax, quality = safeQuality, rotationDeg = remainingRot)
         } else {
             rawJpeg
         }

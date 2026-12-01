@@ -11,6 +11,11 @@
     <string name="metrics_default">0 clients  |  0.0 fps</string>
     <string name="label_camera_facing">Camera Lens</string>
     <string name="switch_front_camera">Use Front Camera (Selfie)</string>
+    <string name="label_target_fps">Target FPS</string>
+    <string name="fps_12">12</string>
+    <string name="fps_20">20</string>
+    <string name="fps_24">24</string>
+    <string name="fps_30">30</string>
     <string name="lens_back">Back Camera</string>
     <string name="lens_front">Front Camera</string>
     <string name="btn_start_cam2">START CAM 2</string>
