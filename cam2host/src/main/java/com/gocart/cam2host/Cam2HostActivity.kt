@@ -73,9 +73,11 @@ class Cam2HostActivity : AppCompatActivity() {
         val savedTargetFps = Cam2HostService.normalizeTargetFps(
             prefs.getInt(KEY_TARGET_FPS, CameraFrameUtils.DEFAULT_TARGET_FPS),
         )
+        val savedHd720p = prefs.getBoolean(KEY_HD_720P, false)
         if (!Cam2HostService.uiState.value.running) {
             Cam2HostService.setFacingFront(this, savedFacingFront)
             Cam2HostService.setTargetFps(this, savedTargetFps)
+            Cam2HostService.setHd720p(this, savedHd720p)
         }
 
         bindListeners()
@@ -129,6 +131,22 @@ class Cam2HostActivity : AppCompatActivity() {
             }
         }
 
+        binding.btnRes480p.setOnClickListener {
+            prefs.edit().putBoolean(KEY_HD_720P, false).apply()
+            Cam2HostService.setHd720p(this, false)
+        }
+        binding.btnRes720p.setOnClickListener {
+            prefs.edit().putBoolean(KEY_HD_720P, true).apply()
+            Cam2HostService.setHd720p(this, true)
+        }
+        binding.btnRefocus.setOnClickListener {
+            if (!Cam2HostService.uiState.value.running) {
+                Toast.makeText(this, "Start Cam 2 before refocusing.", Toast.LENGTH_SHORT).show()
+            } else {
+                Cam2HostService.refocus(this)
+            }
+        }
+
         binding.btnStartStop.setOnClickListener {
             if (Cam2HostService.uiState.value.running) {
                 Cam2HostService.stopHost(this)
@@ -170,6 +188,14 @@ class Cam2HostActivity : AppCompatActivity() {
                 if (active) COLOR_GREEN else COLOR_SURFACE_PILL,
             )
         }
+
+        binding.btnRes480p.backgroundTintList = ColorStateList.valueOf(
+            if (!state.hd720p) COLOR_GREEN else COLOR_SURFACE_PILL,
+        )
+        binding.btnRes720p.backgroundTintList = ColorStateList.valueOf(
+            if (state.hd720p) COLOR_GREEN else COLOR_SURFACE_PILL,
+        )
+        binding.btnRefocus.alpha = if (state.running) 1.0f else 0.55f
 
         binding.tvStatusPill.text = state.statusText
         val pillColor = when {
@@ -240,17 +266,20 @@ class Cam2HostActivity : AppCompatActivity() {
     private fun startCam2Service() {
         val facingFront = binding.switchFrontCamera.isChecked
         val targetFps = Cam2HostService.uiState.value.targetFps
+        val hd720p = Cam2HostService.uiState.value.hd720p
         prefs.edit()
             .putBoolean(KEY_FACING_FRONT, facingFront)
             .putInt(KEY_TARGET_FPS, targetFps)
+            .putBoolean(KEY_HD_720P, hd720p)
             .apply()
-        Cam2HostService.startHost(this, facingFront, targetFps)
+        Cam2HostService.startHost(this, facingFront, targetFps, hd720p)
     }
 
     companion object {
         private const val PREFS_NAME = "cam2_host_prefs"
         private const val KEY_FACING_FRONT = "facing_front"
         private const val KEY_TARGET_FPS = "target_fps"
+        private const val KEY_HD_720P = "hd_720p"
 
         private val COLOR_GREEN = Color.parseColor("#238636")
         private val COLOR_RED = Color.parseColor("#DA3633")

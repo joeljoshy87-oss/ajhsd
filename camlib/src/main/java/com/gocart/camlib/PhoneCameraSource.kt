@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.ImageFormat
+import android.graphics.Rect
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -12,6 +13,9 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.os.Handler
@@ -27,9 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 /**
- * Local Android Camera2 frame source capturing `YUV_420_888` at ~640x480 and emitting
- * upright, `<= 640px` Q60 JPEGs gated by [CameraFrameUtils.MIN_CAPTURE_INTERVAL_MS] and
- * [canAcceptFrame].
+ * Local Android Camera2 frame source capturing `YUV_420_888` at 480p (640x480) or 720p (1280x720)
+ * and emitting upright JPEGs gated by [CameraFrameUtils.MIN_CAPTURE_INTERVAL_MS] and [canAcceptFrame].
  */
 class PhoneCameraSource(
     private val context: Context,
@@ -38,9 +41,13 @@ class PhoneCameraSource(
     private val canAcceptFrame: () -> Boolean = { true },
     private val onJpegCaptured: (ByteArray) -> Unit,
     private val onLog: (String) -> Unit = {},
-    private val targetFps: Int = CameraFrameUtils.DEFAULT_TARGET_FPS
+    private val targetFps: Int = CameraFrameUtils.DEFAULT_TARGET_FPS,
+    private val maxEdge: Int = CameraFrameUtils.MAX_EDGE_PX,
+    private val quality: Int = CameraFrameUtils.JPEG_QUALITY
 ) {
     private val captureIntervalMs: Long = CameraFrameUtils.captureIntervalMsForFps(targetFps)
+    private val safeMaxEdge: Int = maxOf(1, maxEdge)
+    private val safeQuality: Int = quality.coerceIn(1, 100)
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
     private val stateLock = Any()
@@ -50,6 +57,7 @@ class PhoneCameraSource(
     private var imageReader: ImageReader? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var captureSurface: Surface? = null
 
     @Volatile
     private var targetRotationDeg: Int = 0
@@ -61,7 +69,16 @@ class PhoneCameraSource(
     private var supportedAfModes: IntArray = IntArray(0)
 
     @Volatile
+    private var activeAfMode: Int? = null
+
+    @Volatile
+    private var afRegion: MeteringRectangle? = null
+
+    @Volatile
     private var selectedFpsRange: Range<Int>? = null
+
+    @Volatile
+    private var pendingRefocusCancel: Runnable? = null
 
     @SuppressLint("MissingPermission")
     fun start() {
@@ -98,11 +115,17 @@ class PhoneCameraSource(
         if (!stopped.compareAndSet(false, true)) return
         val threadToStop: HandlerThread?
         synchronized(stateLock) {
+            pendingRefocusCancel?.let { cancelTask ->
+                handler?.removeCallbacks(cancelTask)
+            }
+            pendingRefocusCancel = null
+
             try {
                 captureSession?.close()
             } catch (_: Exception) {
             }
             captureSession = null
+            captureSurface = null
 
             try {
                 cameraDevice?.close()
@@ -125,6 +148,116 @@ class PhoneCameraSource(
         try {
             threadToStop?.join(500)
         } catch (_: InterruptedException) {
+        }
+    }
+
+    /**
+     * Triggers a one-shot Camera2 autofocus sweep (`CONTROL_AF_TRIGGER_START`) and returns
+     * to repeating `CONTROL_AF_TRIGGER_IDLE` via `CONTROL_AF_TRIGGER_CANCEL` on lock or timeout.
+     * Skips fixed-focus cameras (`AF_MODE_OFF` only).
+     */
+    fun triggerRefocus() {
+        val cam: CameraDevice?
+        val session: CameraCaptureSession?
+        val surface: Surface?
+        val camHandler: Handler?
+        val afMode: Int?
+        synchronized(stateLock) {
+            if (stopped.get()) return
+            cam = cameraDevice
+            session = captureSession
+            surface = captureSurface
+            camHandler = handler
+            afMode = activeAfMode
+        }
+        if (cam == null || session == null || surface == null || camHandler == null) {
+            onLog("[$label] Refocus skipped (camera session not ready)")
+            return
+        }
+        if (afMode == null) {
+            onLog("[$label] Refocus skipped (fixed-focus camera)")
+            return
+        }
+
+        camHandler.post {
+            val activeOk = synchronized(stateLock) {
+                !stopped.get() && cameraDevice === cam && captureSession === session && captureSurface === surface
+            }
+            if (!activeOk) return@post
+
+            pendingRefocusCancel?.let { camHandler.removeCallbacks(it) }
+            pendingRefocusCancel = null
+
+            val completed = AtomicBoolean(false)
+            val finishRefocus = {
+                if (completed.compareAndSet(false, true)) {
+                    pendingRefocusCancel?.let { camHandler.removeCallbacks(it) }
+                    pendingRefocusCancel = null
+                    val stillActive = synchronized(stateLock) {
+                        !stopped.get() && cameraDevice === cam && captureSession === session && captureSurface === surface
+                    }
+                    if (stillActive) {
+                        try {
+                            val cancelBuilder = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                            cancelBuilder.addTarget(surface)
+                            applyBaseFocusAndAe(cancelBuilder)
+                            cancelBuilder.set(
+                                CaptureRequest.CONTROL_AF_TRIGGER,
+                                CameraMetadata.CONTROL_AF_TRIGGER_CANCEL
+                            )
+                            session.capture(cancelBuilder.build(), null, camHandler)
+
+                            val idleBuilder = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                            idleBuilder.addTarget(surface)
+                            applyBaseFocusAndAe(idleBuilder)
+                            session.setRepeatingRequest(idleBuilder.build(), null, camHandler)
+                        } catch (exc: Exception) {
+                            if (!stopped.get()) {
+                                onLog("[$label] Refocus settle failed: ${exc.message}")
+                            }
+                        }
+                    }
+                }
+            }
+
+            val cancelTask = Runnable { finishRefocus() }
+            pendingRefocusCancel = cancelTask
+            camHandler.postDelayed(cancelTask, REFOCUS_SETTLE_TIMEOUT_MS)
+
+            try {
+                val startBuilder = cam.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                startBuilder.addTarget(surface)
+                applyBaseFocusAndAe(startBuilder)
+                startBuilder.set(
+                    CaptureRequest.CONTROL_AF_TRIGGER,
+                    CameraMetadata.CONTROL_AF_TRIGGER_START
+                )
+                onLog("[$label] Refocus triggered")
+                session.capture(
+                    startBuilder.build(),
+                    object : CameraCaptureSession.CaptureCallback() {
+                        override fun onCaptureCompleted(
+                            cbSession: CameraCaptureSession,
+                            request: CaptureRequest,
+                            result: TotalCaptureResult
+                        ) {
+                            val afState = result.get(CaptureResult.CONTROL_AF_STATE)
+                            if (afState == CameraMetadata.CONTROL_AF_STATE_FOCUSED_LOCKED ||
+                                afState == CameraMetadata.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED ||
+                                afState == CameraMetadata.CONTROL_AF_STATE_PASSIVE_FOCUSED
+                            ) {
+                                finishRefocus()
+                            }
+                        }
+                    },
+                    camHandler
+                )
+            } catch (exc: Exception) {
+                finishRefocus()
+                if (!stopped.get()) {
+                    onLog("[$label] Refocus failed: ${exc.message}")
+                }
+            }
         }
     }
 
@@ -176,6 +309,10 @@ class PhoneCameraSource(
         )
         supportedAfModes =
             chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        activeAfMode = chooseAfMode(supportedAfModes)
+        val maxRegionsAf = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val activeArray: Rect? = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        afRegion = buildCenterAfRegion(activeAfMode, maxRegionsAf, activeArray)
         selectedFpsRange = chooseAeFpsRange(
             chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES),
             targetFps
@@ -243,8 +380,8 @@ class PhoneCameraSource(
                     nv21 = nv21,
                     width = image.width,
                     height = image.height,
-                    maxEdge = CameraFrameUtils.MAX_EDGE_PX,
-                    quality = CameraFrameUtils.JPEG_QUALITY,
+                    maxEdge = safeMaxEdge,
+                    quality = safeQuality,
                     rotationDeg = targetRotationDeg
                 )
                 if (jpeg != null && !stopped.get()) {
@@ -268,7 +405,10 @@ class PhoneCameraSource(
         }
 
         val lensDesc = if (actualFacingFront) "front" else "back"
-        onLog("[$label] Opening $lensDesc camera ($chosenId) ${chosenSize.width}x${chosenSize.height} rot=$targetRotationDeg")
+        onLog(
+            "[$label] Opening $lensDesc camera ($chosenId) ${chosenSize.width}x${chosenSize.height} " +
+                "rot=$targetRotationDeg maxEdge=$safeMaxEdge q=$safeQuality"
+        )
 
         manager.openCamera(chosenId, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
@@ -319,31 +459,17 @@ class PhoneCameraSource(
                                 return
                             }
                             captureSession = session
+                            captureSurface = surface
                         }
                         try {
                             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                             builder.addTarget(surface)
-                            if (CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in supportedAfModes) {
-                                builder.set(
-                                    CaptureRequest.CONTROL_AF_MODE,
-                                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-                                )
-                            } else if (CameraMetadata.CONTROL_AF_MODE_AUTO in supportedAfModes) {
-                                builder.set(
-                                    CaptureRequest.CONTROL_AF_MODE,
-                                    CameraMetadata.CONTROL_AF_MODE_AUTO
-                                )
-                            }
-                            builder.set(
-                                CaptureRequest.CONTROL_AE_MODE,
-                                CameraMetadata.CONTROL_AE_MODE_ON
-                            )
-                            selectedFpsRange?.let { fpsRange ->
-                                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-                            }
+                            applyBaseFocusAndAe(builder)
                             session.setRepeatingRequest(builder.build(), null, camHandler)
                             val rangeMsg = selectedFpsRange?.let { " range=${it.lower}..${it.upper}" }.orEmpty()
-                            onLog("[$label] Camera2 capture active (target=${targetFps}fps$rangeMsg)")
+                            val afMsg = afModeLabel(activeAfMode)
+                            val roiMsg = if (afRegion != null) " roi=center50%" else ""
+                            onLog("[$label] Camera2 capture active (target=${targetFps}fps$rangeMsg af=$afMsg$roiMsg)")
                         } catch (exc: Exception) {
                             if (!stopped.get()) {
                                 onLog("[$label] Capture request failed: ${exc.message}")
@@ -364,6 +490,57 @@ class PhoneCameraSource(
                 onLog("[$label] Camera closed before session start: ${exc.message}")
             }
         }
+    }
+
+    private fun applyBaseFocusAndAe(builder: CaptureRequest.Builder) {
+        val afMode = activeAfMode
+        if (afMode != null) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CameraMetadata.CONTROL_AF_TRIGGER_IDLE)
+            afRegion?.let { region ->
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+            }
+        }
+        builder.set(
+            CaptureRequest.CONTROL_AE_MODE,
+            CameraMetadata.CONTROL_AE_MODE_ON
+        )
+        selectedFpsRange?.let { fpsRange ->
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+        }
+    }
+
+    private fun chooseAfMode(modes: IntArray): Int? = when {
+        CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO in modes ->
+            CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+        CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE in modes ->
+            CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+        CameraMetadata.CONTROL_AF_MODE_AUTO in modes ->
+            CameraMetadata.CONTROL_AF_MODE_AUTO
+        else -> null
+    }
+
+    private fun afModeLabel(mode: Int?): String = when (mode) {
+        CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_VIDEO -> "CONTINUOUS_VIDEO"
+        CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE -> "CONTINUOUS_PICTURE"
+        CameraMetadata.CONTROL_AF_MODE_AUTO -> "AUTO"
+        else -> "FIXED"
+    }
+
+    private fun buildCenterAfRegion(
+        afMode: Int?,
+        maxRegionsAf: Int,
+        activeArray: Rect?
+    ): MeteringRectangle? {
+        if (afMode == null || maxRegionsAf <= 0 || activeArray == null) return null
+        val width = activeArray.width()
+        val height = activeArray.height()
+        if (width <= 0 || height <= 0) return null
+        val cropW = (width * 0.5f).toInt().coerceAtLeast(1)
+        val cropH = (height * 0.5f).toInt().coerceAtLeast(1)
+        val left = activeArray.left + (width - cropW) / 2
+        val top = activeArray.top + (height - cropH) / 2
+        return MeteringRectangle(left, top, cropW, cropH, MeteringRectangle.METERING_WEIGHT_MAX)
     }
 
     private fun resolveDisplayRotationDeg(): Int {
@@ -395,17 +572,27 @@ class PhoneCameraSource(
     }
 
     private fun chooseCaptureSize(sizes: Array<Size>?): Size {
-        if (sizes == null || sizes.isEmpty()) return Size(640, 480)
-        sizes.firstOrNull { it.width == 640 && it.height == 480 }?.let { return it }
+        val want720p = safeMaxEdge >= CameraFrameUtils.HD_720P_MAX_EDGE_PX
+        val defaultW = if (want720p) 1280 else 640
+        val defaultH = if (want720p) 720 else 480
+        if (sizes == null || sizes.isEmpty()) return Size(defaultW, defaultH)
 
-        val targetPixels = 640 * 480
-        val candidates = sizes.filter { maxOf(it.width, it.height) in 320..1280 }
+        sizes.firstOrNull { it.width == defaultW && it.height == defaultH }?.let { return it }
+
+        val targetPixels = defaultW * defaultH
+        val maxCandidateEdge = if (want720p) 1920 else 1280
+        val minPreferredEdge = if (want720p) 720 else 480
+        val candidates = sizes.filter { maxOf(it.width, it.height) in 320..maxCandidateEdge }
         val pool = if (candidates.isNotEmpty()) candidates else sizes.toList()
         return pool.minWithOrNull(
             compareBy<Size>(
-                { if (maxOf(it.width, it.height) >= 480) 0 else 1 },
+                { if (maxOf(it.width, it.height) >= minPreferredEdge) 0 else 1 },
                 { abs(it.width * it.height - targetPixels) }
             )
-        ) ?: Size(640, 480)
+        ) ?: Size(defaultW, defaultH)
+    }
+
+    companion object {
+        private const val REFOCUS_SETTLE_TIMEOUT_MS = 500L
     }
 }

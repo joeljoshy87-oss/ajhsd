@@ -33,7 +33,8 @@ data class MjpegExtractResult(
  */
 object CameraFrameUtils {
     const val MAX_EDGE_PX = 640
-    const val JPEG_QUALITY = 60
+    const val HD_720P_MAX_EDGE_PX = 1280
+    const val JPEG_QUALITY = 75
     const val DEFAULT_TARGET_FPS = 24
     const val MIN_CAPTURE_INTERVAL_MS = 41L
     const val BEACON_PREFIX = "GOCART_CAM2 "

@@ -1199,3 +1199,162 @@ def test_modality_outbound_suppression_and_modalities_state_sync(tmp_path: Path)
         bridge_runner.stop_relay()
         server.stop()
 
+
+def test_send_enroll_command_packaging_type_compat_and_validation() -> None:
+    for omitted_val in (None, "", "   ", "general", " GENERAL "):
+        res = json.loads(
+            bridge_runner.send_enroll_command(
+                "Sparkling Water",
+                249,
+                sku_id="SKU_SPARKLING",
+                barcode="012345678905",
+                weight_grams=0.0,
+                frame_count=4,
+                packaging_type=omitted_val,
+            )
+        )
+        assert res["ok"] is False
+        assert "packaging_type" not in res["payload"]
+        assert res["payload"] == {
+            "type": "enroll_item",
+            "name": "Sparkling Water",
+            "price_cents": 249,
+            "sku_id": "SKU_SPARKLING",
+            "barcode": "012345678905",
+            "weight_grams": 0.0,
+            "frame_count": 4,
+        }
+
+    for pkg_in, pkg_expected in (
+        ("auto", "auto"),
+        ("  Auto ", "auto"),
+        ("rigid_box", "rigid_box"),
+        ("flexible_pouch", "flexible_pouch"),
+    ):
+        res = json.loads(
+            bridge_runner.send_enroll_command(
+                "Test Item",
+                199,
+                sku_id="SKU_TEST",
+                barcode="",
+                weight_grams=150.0,
+                frame_count=4,
+                packaging_type=pkg_in,
+            )
+        )
+        assert res["ok"] is False
+        assert res["payload"]["packaging_type"] == pkg_expected
+        assert len(res["payload"]) == 8
+
+    assert json.loads(
+        bridge_runner.send_enroll_command("Test Item", 199, packaging_type="mystery_box")
+    )["ok"] is False
+    assert json.loads(
+        bridge_runner.send_enroll_command("Test Item", 199, packaging_type=123)  # type: ignore[arg-type]
+    )["ok"] is False
+
+
+def test_enroll_packaging_type_and_policy_strict_rigid_end_to_end(tmp_path: Path) -> None:
+    bundle_dir = _extract_mobile_zip(tmp_path / "bundle_pkg_policy")
+    server = _LocalWsServer()
+    port = server.start()
+
+    try:
+        started = bridge_runner.start_relay(
+            f"ws://127.0.0.1:{port}/ws/cart?token=tok",
+            str(bundle_dir),
+        )
+        assert started is True
+
+        _drain_events_until(
+            lambda evs: any(
+                e.get("type") == "ws_status" and e.get("state") == "connected" for e in evs
+            )
+        )
+
+        # 1) Explicit packaging_type="auto" sent over WS, resolved packaging_type surfaced in enroll_ack
+        enroll_resp = json.loads(
+            bridge_runner.send_enroll_command(
+                "Cereal Box",
+                399,
+                sku_id="SKU_CEREAL",
+                barcode="",
+                weight_grams=0.0,
+                frame_count=4,
+                packaging_type="auto",
+            )
+        )
+        assert enroll_resp["ok"] is True
+        assert enroll_resp["payload"]["packaging_type"] == "auto"
+        assert _wait_until(
+            lambda: any(
+                json.loads(r).get("type") == "enroll_item"
+                and json.loads(r).get("packaging_type") == "auto"
+                for r in server.received_text
+            )
+        )
+
+        server.send_json(
+            {
+                "type": "enroll_ack",
+                "ok": True,
+                "sku_id": "SKU_CEREAL",
+                "name": "Cereal Box",
+                "price_cents": 399,
+                "weight_grams": 420.0,
+                "weight_source": "load_cell",
+                "barcode": "5449000000996",
+                "packaging_type": "rigid_box",
+                "prototypes_indexed": 4,
+            }
+        )
+        ack_events = _drain_events_until(
+            lambda evs: any(e.get("type") == "enroll_ack" for e in evs)
+        )
+        ack = next(e for e in ack_events if e.get("type") == "enroll_ack")
+        assert ack["ok"] is True
+        assert ack["packaging_type"] == "rigid_box"
+        assert "pkg=rigid_box" in ack["message"]
+
+        # 2) Server modalities_state with sibling policy={"strict_rigid_barcode": True}
+        server.send_json(
+            {
+                "type": "modalities_state",
+                "session_id": "s1",
+                "modalities": {
+                    "use_weight": True,
+                    "use_cam1": True,
+                    "use_cam2": True,
+                    "use_barcode": True,
+                    "use_visual": True,
+                    "use_ocr": True,
+                    "allow_show_and_put": True,
+                    "allow_toss_in": True,
+                    "enable_clump_guard": True,
+                    "enable_tamper_guard": True,
+                },
+                "policy": {"strict_rigid_barcode": True},
+            }
+        )
+        mod_events = _drain_events_until(
+            lambda evs: any(e.get("type") == "modalities" for e in evs)
+        )
+        m_ev = next(e for e in mod_events if e.get("type") == "modalities")
+        assert len(m_ev["modalities"]) == 10
+        assert m_ev["summary"] == "ALL ON"
+        assert m_ev["policy"] == {"strict_rigid_barcode": True}
+        assert "strict_rigid=ON" in m_ev["message"]
+
+        # Dedicated strict_rigid command flips active policy state without touching 10-flag maps
+        assert json.loads(bridge_runner.parse_command("strict_rigid")) == {
+            "action": "cmd",
+            "payload": {"type": "set_modalities", "strict_rigid_barcode": False},
+        }
+        assert json.loads(bridge_runner.parse_command("strict_rigid on")) == {
+            "action": "cmd",
+            "payload": {"type": "set_modalities", "strict_rigid_barcode": True},
+        }
+    finally:
+        bridge_runner.stop_relay()
+        server.stop()
+

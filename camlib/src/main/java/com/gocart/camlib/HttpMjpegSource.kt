@@ -10,7 +10,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * HTTP MJPEG (`multipart/x-mixed-replace`) and JPEG snapshot (`/shot.jpg`) source with
- * backoff reconnects (`1s`, `2s`, `5s`), `<= 640px` scaling, and `canAcceptFrame()` gating.
+ * backoff reconnects (`1s`, `2s`, `5s`), configurable `maxEdge` scaling, and `canAcceptFrame()` gating.
  */
 class HttpMjpegSource(
     private val label: String,
@@ -18,9 +18,13 @@ class HttpMjpegSource(
     private val canAcceptFrame: () -> Boolean = { true },
     private val onJpegCaptured: (ByteArray) -> Unit,
     private val onLog: (String) -> Unit = {},
-    maxFps: Int = 30
+    maxFps: Int = 30,
+    maxEdge: Int = CameraFrameUtils.MAX_EDGE_PX,
+    quality: Int = CameraFrameUtils.JPEG_QUALITY
 ) {
     private val captureIntervalMs: Long = CameraFrameUtils.captureIntervalMsForFps(maxFps)
+    private val safeMaxEdge: Int = maxOf(1, maxEdge)
+    private val safeQuality: Int = quality.coerceIn(1, 100)
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
 
@@ -100,8 +104,8 @@ class HttpMjpegSource(
                             lastCaptureMs = nowMs
                             val scaled = CameraFrameUtils.scaleAndRotateJpeg(
                                 rawBytes,
-                                maxEdge = CameraFrameUtils.MAX_EDGE_PX,
-                                quality = CameraFrameUtils.JPEG_QUALITY,
+                                maxEdge = safeMaxEdge,
+                                quality = safeQuality,
                                 rotationDeg = 0
                             )
                             if (scaled != null && !stopped.get()) {
@@ -199,8 +203,8 @@ class HttpMjpegSource(
                         lastCaptureMs = nowMs
                         val scaled = CameraFrameUtils.scaleAndRotateJpeg(
                             extracted.jpeg,
-                            maxEdge = CameraFrameUtils.MAX_EDGE_PX,
-                            quality = CameraFrameUtils.JPEG_QUALITY,
+                            maxEdge = safeMaxEdge,
+                            quality = safeQuality,
                             rotationDeg = 0
                         )
                         if (scaled != null && !stopped.get()) {

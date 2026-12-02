@@ -46,7 +46,7 @@ import kotlin.math.roundToInt
  * - All ExoPlayer API calls run strictly on [ExoGlPipeline]'s dedicated playback [HandlerThread].
  * - [SurfaceTexture.updateTexImage] is always called on every available frame so MediaCodec / MediaMTX
  *   buffers never back up.
- * - GPU->CPU [GLES20.glReadPixels] + JPEG Q60 compression run only when
+ * - GPU->CPU [GLES20.glReadPixels] + JPEG Q75 compression run only when
  *   `(nowMs - lastCaptureMs) >= 83L` AND [canAcceptFrame] returns `true`.
  * - Single-cam mode (`cam2Url == null` or blank) allocates only 1 pipeline.
  * - [setCam2Active] cleanly stops/restarts Cam 2 without interrupting Cam 1.
@@ -58,8 +58,12 @@ class RtmpFrameGrabber(
     private val cam2Url: String? = null,
     private val canAcceptFrame: () -> Boolean,
     private val onFramePair: (cam1Jpeg: ByteArray, cam2Jpeg: ByteArray?) -> Unit,
-    private val onLog: (String) -> Unit
+    private val onLog: (String) -> Unit,
+    maxEdge: Int = MAX_EDGE_PX,
+    quality: Int = JPEG_QUALITY
 ) {
+    private val safeMaxEdge: Int = maxOf(1, maxEdge)
+    private val safeQuality: Int = quality.coerceIn(1, 100)
     private val started = AtomicBoolean(false)
     private val stopped = AtomicBoolean(false)
     private val pipelineLock = Any()
@@ -140,6 +144,24 @@ class RtmpFrameGrabber(
         }
     }
 
+    /**
+     * Triggers one-shot Camera2 autofocus on any active local `phone://` camera pipeline.
+     * Returns `true` if at least one local camera source was triggered.
+     */
+    fun triggerRefocus(): Boolean {
+        synchronized(pipelineLock) {
+            if (stopped.get() || !started.get()) return false
+            var triggered = false
+            if (cam1Pipeline?.triggerRefocus() == true) {
+                triggered = true
+            }
+            if (cam2Active && cam2Pipeline?.triggerRefocus() == true) {
+                triggered = true
+            }
+            return triggered
+        }
+    }
+
     private fun createCam2Pipeline(trimmedCam2Url: String): SourcePipeline =
         createPipeline(
             label = "Cam2",
@@ -175,11 +197,18 @@ class RtmpFrameGrabber(
                     facingFront = facingFront,
                     canAcceptFrame = canAcceptFrame,
                     onJpegCaptured = onJpegCaptured,
-                    onLog = onLog
+                    onLog = onLog,
+                    maxEdge = safeMaxEdge,
+                    quality = safeQuality
                 )
                 object : SourcePipeline {
-                    override fun start() = source.start()
-                    override fun stop() = source.stop()
+                    private val phoneSource = source
+                    override fun start() = phoneSource.start()
+                    override fun stop() = phoneSource.stop()
+                    override fun triggerRefocus(): Boolean {
+                        phoneSource.triggerRefocus()
+                        return true
+                    }
                 }
             }
 
@@ -189,7 +218,9 @@ class RtmpFrameGrabber(
                     streamUrl = normalizedUrl,
                     canAcceptFrame = canAcceptFrame,
                     onJpegCaptured = onJpegCaptured,
-                    onLog = onLog
+                    onLog = onLog,
+                    maxEdge = safeMaxEdge,
+                    quality = safeQuality
                 )
                 object : SourcePipeline {
                     override fun start() = source.start()
@@ -216,12 +247,13 @@ class RtmpFrameGrabber(
     private interface SourcePipeline {
         fun start()
         fun stop()
+        fun triggerRefocus(): Boolean = false
     }
 
     companion object {
         const val MIN_CAPTURE_INTERVAL_MS = 83L
         const val MAX_EDGE_PX = 640
-        const val JPEG_QUALITY = 60
+        const val JPEG_QUALITY = 75
         val RETRY_DELAYS_MS = longArrayOf(1000L, 2000L, 5000L)
 
         fun computeScaledDimensions(srcW: Int, srcH: Int, maxEdge: Int = MAX_EDGE_PX): Pair<Int, Int> {
@@ -532,7 +564,7 @@ class RtmpFrameGrabber(
                 return
             }
 
-            val (outW, outH) = computeScaledDimensions(srcW, srcH, MAX_EDGE_PX)
+            val (outW, outH) = computeScaledDimensions(srcW, srcH, safeMaxEdge)
             ensureFbo(outW, outH)
 
             st.getTransformMatrix(texMatrix)
@@ -570,7 +602,7 @@ class RtmpFrameGrabber(
             bmp.copyPixelsFromBuffer(buf)
 
             jpegStream.reset()
-            if (!bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegStream)) {
+            if (!bmp.compress(Bitmap.CompressFormat.JPEG, safeQuality, jpegStream)) {
                 return
             }
             val jpegBytes = jpegStream.toByteArray()

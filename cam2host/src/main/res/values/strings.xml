@@ -16,6 +16,10 @@
     <string name="fps_20">20</string>
     <string name="fps_24">24</string>
     <string name="fps_30">30</string>
+    <string name="label_resolution">Stream</string>
+    <string name="res_480p">480p</string>
+    <string name="res_720p">720p</string>
+    <string name="btn_refocus">Refocus</string>
     <string name="lens_back">Back Camera</string>
     <string name="lens_front">Front Camera</string>
     <string name="btn_start_cam2">START CAM 2</string>

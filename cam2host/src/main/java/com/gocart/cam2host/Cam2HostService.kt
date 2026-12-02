@@ -44,6 +44,8 @@ data class Cam2HostUiState(
     val clients: Int = 0,
     val facingFront: Boolean = false,
     val targetFps: Int = CameraFrameUtils.DEFAULT_TARGET_FPS,
+    val hd720p: Boolean = false,
+    val maxEdge: Int = CameraFrameUtils.MAX_EDGE_PX,
     val statusText: String = "IDLE",
     val logs: List<String> = emptyList(),
 )
@@ -81,16 +83,22 @@ class Cam2HostService : Service() {
                 val targetFps = normalizeTargetFps(
                     intent.getIntExtra(EXTRA_TARGET_FPS, _uiState.value.targetFps),
                 )
+                val hd720p = intent.getBooleanExtra(
+                    EXTRA_HD_720P,
+                    _uiState.value.hd720p,
+                )
                 _uiState.update {
                     it.copy(
                         facingFront = facingFront,
                         targetFps = targetFps,
+                        hd720p = hd720p,
+                        maxEdge = maxEdgeForResolution(hd720p),
                         statusText = "STARTING",
                     )
                 }
                 startForegroundCompat(buildNotification(_uiState.value))
                 workerExecutor.execute {
-                    startStreaming(facingFront, targetFps)
+                    startStreaming(facingFront, targetFps, hd720p)
                 }
             }
 
@@ -99,7 +107,7 @@ class Cam2HostService : Service() {
                 _uiState.update { it.copy(facingFront = facingFront) }
                 if (runningFlag.get()) {
                     workerExecutor.execute {
-                        reconfigureCamera(facingFront, _uiState.value.targetFps)
+                        reconfigureCamera(facingFront, _uiState.value.targetFps, _uiState.value.hd720p)
                     }
                 }
             }
@@ -111,7 +119,30 @@ class Cam2HostService : Service() {
                 _uiState.update { it.copy(targetFps = targetFps) }
                 if (runningFlag.get()) {
                     workerExecutor.execute {
-                        reconfigureCamera(_uiState.value.facingFront, targetFps)
+                        reconfigureCamera(_uiState.value.facingFront, targetFps, _uiState.value.hd720p)
+                    }
+                }
+            }
+
+            ACTION_SET_RESOLUTION -> {
+                val hd720p = intent.getBooleanExtra(EXTRA_HD_720P, false)
+                _uiState.update {
+                    it.copy(
+                        hd720p = hd720p,
+                        maxEdge = maxEdgeForResolution(hd720p),
+                    )
+                }
+                if (runningFlag.get()) {
+                    workerExecutor.execute {
+                        reconfigureCamera(_uiState.value.facingFront, _uiState.value.targetFps, hd720p)
+                    }
+                }
+            }
+
+            ACTION_REFOCUS -> {
+                if (runningFlag.get()) {
+                    workerExecutor.execute {
+                        triggerRefocus()
                     }
                 }
             }
@@ -148,7 +179,7 @@ class Cam2HostService : Service() {
         super.onDestroy()
     }
 
-    private fun startStreaming(facingFront: Boolean, targetFps: Int) {
+    private fun startStreaming(facingFront: Boolean, targetFps: Int, hd720p: Boolean) {
         synchronized(pipelineLock) {
             teardownPipelineLocked()
         }
@@ -173,7 +204,7 @@ class Cam2HostService : Service() {
             return
         }
 
-        val camera = createCameraSource(facingFront, targetFps, server)
+        val camera = createCameraSource(facingFront, targetFps, hd720p, server)
         val beacon = LanBeacon.BeaconBroadcaster(
             context = this,
             port = LanBeacon.DEFAULT_BEACON_PORT,
@@ -199,23 +230,33 @@ class Cam2HostService : Service() {
             it.copy(
                 running = true,
                 facingFront = facingFront,
+                hd720p = hd720p,
+                maxEdge = maxEdgeForResolution(hd720p),
                 url = streamUrl,
                 fps = 0.0,
                 clients = 0,
                 statusText = "LIVE",
             )
         }
+        val resLabel = if (hd720p) "720p" else "480p"
         appendLog(
-            "[Cam2Host] Started (${if (facingFront) "front" else "back"} camera @ ${targetFps}fps) " +
+            "[Cam2Host] Started (${if (facingFront) "front" else "back"} camera $resLabel @ ${targetFps}fps) " +
                 if (streamUrl.isNotEmpty()) streamUrl else "(waiting for Wi-Fi IP)",
         )
         updateNotification(force = true)
         startStatsLoop()
     }
 
-    private fun reconfigureCamera(facingFront: Boolean, targetFps: Int) {
+    private fun reconfigureCamera(facingFront: Boolean, targetFps: Int, hd720p: Boolean) {
         if (!runningFlag.get()) {
-            _uiState.update { it.copy(facingFront = facingFront, targetFps = targetFps) }
+            _uiState.update {
+                it.copy(
+                    facingFront = facingFront,
+                    targetFps = targetFps,
+                    hd720p = hd720p,
+                    maxEdge = maxEdgeForResolution(hd720p),
+                )
+            }
             return
         }
         val server: MjpegCameraServer?
@@ -231,7 +272,7 @@ class Cam2HostService : Service() {
         }
         if (server == null || !runningFlag.get()) return
 
-        val nextCamera = createCameraSource(facingFront, targetFps, server)
+        val nextCamera = createCameraSource(facingFront, targetFps, hd720p, server)
         synchronized(pipelineLock) {
             if (!runningFlag.get()) return
             cameraSource = nextCamera
@@ -239,9 +280,26 @@ class Cam2HostService : Service() {
         frameCounter.set(0)
         lastStatsMs = SystemClock.elapsedRealtime()
         nextCamera.start()
-        _uiState.update { it.copy(facingFront = facingFront, targetFps = targetFps) }
-        appendLog("[Cam2Host] Camera -> ${if (facingFront) "Front" else "Back"} @ ${targetFps}fps")
+        _uiState.update {
+            it.copy(
+                facingFront = facingFront,
+                targetFps = targetFps,
+                hd720p = hd720p,
+                maxEdge = maxEdgeForResolution(hd720p),
+            )
+        }
+        val resLabel = if (hd720p) "720p" else "480p"
+        appendLog("[Cam2Host] Camera -> ${if (facingFront) "Front" else "Back"} $resLabel @ ${targetFps}fps")
         updateNotification(force = true)
+    }
+
+    private fun triggerRefocus() {
+        val cam = synchronized(pipelineLock) { cameraSource }
+        if (cam == null) {
+            appendLog("[Cam2Host] Refocus skipped: camera not active")
+            return
+        }
+        cam.triggerRefocus()
     }
 
     private fun stopStreaming(finalStatus: String, logLine: String?) {
@@ -268,6 +326,7 @@ class Cam2HostService : Service() {
     private fun createCameraSource(
         facingFront: Boolean,
         targetFps: Int,
+        hd720p: Boolean,
         server: MjpegCameraServer,
     ): PhoneCameraSource {
         return PhoneCameraSource(
@@ -281,6 +340,8 @@ class Cam2HostService : Service() {
             },
             onLog = { msg -> appendLog(msg) },
             targetFps = targetFps,
+            maxEdge = maxEdgeForResolution(hd720p),
+            quality = CameraFrameUtils.JPEG_QUALITY,
         )
     }
 
@@ -456,14 +517,23 @@ class Cam2HostService : Service() {
         const val ACTION_STOP = "com.gocart.cam2host.action.STOP"
         const val ACTION_SET_FACING = "com.gocart.cam2host.action.SET_FACING"
         const val ACTION_SET_FPS = "com.gocart.cam2host.action.SET_FPS"
+        const val ACTION_SET_RESOLUTION = "com.gocart.cam2host.action.SET_RESOLUTION"
+        const val ACTION_REFOCUS = "com.gocart.cam2host.action.REFOCUS"
 
         const val EXTRA_FACING_FRONT = "extra_facing_front"
         const val EXTRA_TARGET_FPS = "extra_target_fps"
+        const val EXTRA_HD_720P = "extra_hd_720p"
+
+        const val MAX_EDGE_480P = CameraFrameUtils.MAX_EDGE_PX
+        const val MAX_EDGE_720P = CameraFrameUtils.HD_720P_MAX_EDGE_PX
 
         val ALLOWED_TARGET_FPS = listOf(12, 20, 24, 30)
 
         fun normalizeTargetFps(fps: Int): Int =
             if (fps in ALLOWED_TARGET_FPS) fps else CameraFrameUtils.DEFAULT_TARGET_FPS
+
+        fun maxEdgeForResolution(hd720p: Boolean): Int =
+            if (hd720p) MAX_EDGE_720P else MAX_EDGE_480P
 
         private const val STATS_INTERVAL_MS = 500L
         private const val NOTIF_UPDATE_INTERVAL_MS = 1500L
@@ -494,11 +564,13 @@ class Cam2HostService : Service() {
             context: Context,
             facingFront: Boolean,
             targetFps: Int = CameraFrameUtils.DEFAULT_TARGET_FPS,
+            hd720p: Boolean = false,
         ) {
             val intent = Intent(context, Cam2HostService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_FACING_FRONT, facingFront)
                 putExtra(EXTRA_TARGET_FPS, normalizeTargetFps(targetFps))
+                putExtra(EXTRA_HD_720P, hd720p)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -535,6 +607,33 @@ class Cam2HostService : Service() {
                 }
                 context.startService(intent)
             }
+        }
+
+        fun setHd720p(context: Context, hd720p: Boolean) {
+            _uiState.update {
+                it.copy(
+                    hd720p = hd720p,
+                    maxEdge = maxEdgeForResolution(hd720p),
+                )
+            }
+            if (runningFlag.get()) {
+                val intent = Intent(context, Cam2HostService::class.java).apply {
+                    action = ACTION_SET_RESOLUTION
+                    putExtra(EXTRA_HD_720P, hd720p)
+                }
+                context.startService(intent)
+            }
+        }
+
+        fun refocus(context: Context) {
+            if (!runningFlag.get()) {
+                appendLog("[Cam2Host] Start Cam 2 before refocusing")
+                return
+            }
+            val intent = Intent(context, Cam2HostService::class.java).apply {
+                action = ACTION_REFOCUS
+            }
+            context.startService(intent)
         }
     }
 }

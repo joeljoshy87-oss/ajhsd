@@ -50,6 +50,8 @@ class RelayForegroundService : Service() {
     private var activeRtmpUrl: String? = null
     @Volatile
     private var activeCam2Url: String? = null
+    @Volatile
+    private var activeMaxEdge: Int = MAX_EDGE_480P
     private var espManager: EspTransportManager? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lastNotificationUpdateMs = 0L
@@ -78,6 +80,7 @@ class RelayForegroundService : Service() {
                 val cam2Url = intent.getStringExtra(EXTRA_CAM2_URL)?.trim()?.takeIf { it.isNotEmpty() }
                 val espUrl = intent.getStringExtra(EXTRA_ESP_URL)?.trim()?.takeIf { it.isNotEmpty() }
                 val explicitBundle = intent.getStringExtra(EXTRA_BUNDLE_DIR)?.trim()?.takeIf { it.isNotEmpty() }
+                val maxEdge = normalizeMaxEdge(intent.getIntExtra(EXTRA_MAX_EDGE, MAX_EDGE_480P))
                 val hasCameraPerm = ContextCompat.checkSelfPermission(
                     this,
                     Manifest.permission.CAMERA
@@ -85,7 +88,7 @@ class RelayForegroundService : Service() {
                 val includeCamera = RelayConfig.usesLocalCameraSource(rtmpUrl, cam2Url) && hasCameraPerm
                 startForegroundCompat(buildNotification(RelayStateRepository.uiState.value), includeCamera)
                 workerExecutor.execute {
-                    startRelayPipeline(colabUrl, rtmpUrl, cam2Url, espUrl, explicitBundle)
+                    startRelayPipeline(colabUrl, rtmpUrl, cam2Url, espUrl, explicitBundle, maxEdge)
                 }
             }
 
@@ -105,9 +108,53 @@ class RelayForegroundService : Service() {
                 val barcode = intent.getStringExtra(EXTRA_ENROLL_BARCODE).orEmpty()
                 val weightGrams = intent.getDoubleExtra(EXTRA_ENROLL_WEIGHT_GRAMS, 0.0)
                 val frameCount = intent.getIntExtra(EXTRA_ENROLL_FRAME_COUNT, DEFAULT_ENROLL_FRAME_COUNT)
+                val packagingType = intent.getStringExtra(EXTRA_ENROLL_PACKAGING_TYPE)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
                 if (name.isNotBlank()) {
                     workerExecutor.execute {
-                        dispatchEnroll(name, priceCents, skuId, barcode, weightGrams, frameCount)
+                        dispatchEnroll(
+                            name,
+                            priceCents,
+                            skuId,
+                            barcode,
+                            weightGrams,
+                            frameCount,
+                            packagingType
+                        )
+                    }
+                }
+            }
+
+            ACTION_REFOCUS -> {
+                workerExecutor.execute {
+                    val grabber = synchronized(grabberLock) { frameGrabber }
+                    if (!relayActive.get() || grabber == null) {
+                        RelayStateRepository.appendLog("[Cam] Refocus skipped: relay camera not active.")
+                    } else if (!grabber.triggerRefocus()) {
+                        RelayStateRepository.appendLog("[Cam] Refocus applies to local phone:// camera sources only.")
+                    }
+                }
+            }
+
+            ACTION_SET_RESOLUTION -> {
+                val nextMaxEdge = normalizeMaxEdge(intent.getIntExtra(EXTRA_MAX_EDGE, MAX_EDGE_480P))
+                workerExecutor.execute {
+                    if (activeMaxEdge == nextMaxEdge) return@execute
+                    activeMaxEdge = nextMaxEdge
+                    val resLabel = if (nextMaxEdge >= MAX_EDGE_720P) "720p (1280px)" else "480p (640px)"
+                    RelayStateRepository.appendLog("[Cam] Stream resolution -> $resLabel")
+                    if (!relayActive.get()) return@execute
+                    val rtmp = activeRtmpUrl
+                    val hadGrabber = synchronized(grabberLock) { frameGrabber != null }
+                    if (hadGrabber && !rtmp.isNullOrBlank()) {
+                        val useCam2 = RelayStateRepository.uiState.value.modalities["use_cam2"] ?: true
+                        stopFrameGrabberLocked()
+                        startFrameGrabberIfStoppedLocked(
+                            rtmpUrl = rtmp,
+                            cam2Url = activeCam2Url,
+                            initialCam2Active = useCam2
+                        )
                     }
                 }
             }
@@ -160,9 +207,11 @@ class RelayForegroundService : Service() {
         rtmpUrl: String,
         cam2Url: String?,
         espUrl: String?,
-        explicitBundlePath: String?
+        explicitBundlePath: String?,
+        maxEdge: Int = MAX_EDGE_480P
     ) {
         stopRelayPipeline(finalStatus = RelayStatus.CONNECTING, logLine = null)
+        activeMaxEdge = normalizeMaxEdge(maxEdge)
 
         val bundleDir = explicitBundlePath?.let { File(it) } ?: MobileZipManager.getBundleDir(this)
         if (!MobileZipManager.isValidBundleDir(bundleDir)) {
@@ -366,7 +415,8 @@ class RelayForegroundService : Service() {
         skuId: String,
         barcode: String,
         weightGrams: Double,
-        frameCount: Int
+        frameCount: Int,
+        packagingType: String? = null
     ) {
         val mod = bridgeModule
         if (!relayActive.get() || mod == null) {
@@ -389,7 +439,8 @@ class RelayForegroundService : Service() {
                 skuId,
                 barcode,
                 weightGrams,
-                frameCount
+                frameCount,
+                packagingType
             ).toString()
             val obj = JSONObject(respJson)
             val ok = obj.optBoolean("ok", false)
@@ -492,7 +543,9 @@ class RelayForegroundService : Service() {
             },
             onLog = { line ->
                 RelayStateRepository.appendLog(line)
-            }
+            },
+            maxEdge = activeMaxEdge,
+            quality = RtmpFrameGrabber.JPEG_QUALITY
         )
     }
 
@@ -694,17 +747,22 @@ class RelayForegroundService : Service() {
                 val name = obj.optString("name", "")
                 val hasWeight = obj.has("weight_grams") && !obj.isNull("weight_grams")
                 val weightGrams = if (hasWeight) obj.optDouble("weight_grams", 0.0) else 0.0
+                val packagingType = obj.optString("packaging_type", "")
+                    .trim()
+                    .takeIf { it.isNotEmpty() && !obj.isNull("packaging_type") }
                 val err = obj.optString("error", "").ifBlank {
                     obj.optString("detail", "Enrollment failed")
                 }
                 val logLine = message.ifBlank {
                     if (ok) {
+                        val pkgSuffix = packagingType?.let { " | pkg=$it" }.orEmpty()
                         String.format(
                             Locale.US,
-                            "[Enroll] Enrolled %s (%s, %.1fg) — remove item to scan",
+                            "[Enroll] Enrolled %s (%s, %.1fg%s) — remove item to scan",
                             name.ifBlank { skuId },
                             skuId,
-                            weightGrams
+                            weightGrams,
+                            pkgSuffix
                         )
                     } else {
                         "[Enroll] Failed: $err"
@@ -925,6 +983,14 @@ class RelayForegroundService : Service() {
         const val ACTION_STOP = "com.gocart.relay.action.STOP"
         const val ACTION_SEND_COMMAND = "com.gocart.relay.action.SEND_COMMAND"
         const val ACTION_ENROLL = "com.gocart.relay.action.ENROLL"
+        const val ACTION_REFOCUS = "com.gocart.relay.action.REFOCUS"
+        const val ACTION_SET_RESOLUTION = "com.gocart.relay.action.SET_RESOLUTION"
+
+        const val MAX_EDGE_480P = RtmpFrameGrabber.MAX_EDGE_PX
+        const val MAX_EDGE_720P = 1280
+
+        fun normalizeMaxEdge(maxEdge: Int): Int =
+            if (maxEdge >= MAX_EDGE_720P) MAX_EDGE_720P else MAX_EDGE_480P
 
         const val EXTRA_COLAB_URL = "extra_colab_url"
         const val EXTRA_RTMP_URL = "extra_rtmp_url"
@@ -932,12 +998,14 @@ class RelayForegroundService : Service() {
         const val EXTRA_ESP_URL = "extra_esp_url"
         const val EXTRA_COMMAND = "extra_command"
         const val EXTRA_BUNDLE_DIR = "extra_bundle_dir"
+        const val EXTRA_MAX_EDGE = "extra_max_edge"
         const val EXTRA_ENROLL_NAME = "extra_enroll_name"
         const val EXTRA_ENROLL_PRICE_CENTS = "extra_enroll_price_cents"
         const val EXTRA_ENROLL_SKU_ID = "extra_enroll_sku_id"
         const val EXTRA_ENROLL_BARCODE = "extra_enroll_barcode"
         const val EXTRA_ENROLL_WEIGHT_GRAMS = "extra_enroll_weight_grams"
         const val EXTRA_ENROLL_FRAME_COUNT = "extra_enroll_frame_count"
+        const val EXTRA_ENROLL_PACKAGING_TYPE = "extra_enroll_packaging_type"
 
         val uiState: StateFlow<RelayUiState>
             get() = RelayStateRepository.uiState
@@ -948,12 +1016,14 @@ class RelayForegroundService : Service() {
             rtmpUrl: String,
             cam2Url: String? = null,
             bundleDir: String? = null,
-            espUrl: String? = null
+            espUrl: String? = null,
+            maxEdge: Int = MAX_EDGE_480P
         ) {
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_COLAB_URL, colabUrl)
                 putExtra(EXTRA_RTMP_URL, rtmpUrl)
+                putExtra(EXTRA_MAX_EDGE, normalizeMaxEdge(maxEdge))
                 if (!cam2Url.isNullOrBlank()) {
                     putExtra(EXTRA_CAM2_URL, cam2Url.trim())
                 }
@@ -982,6 +1052,21 @@ class RelayForegroundService : Service() {
             context.startService(intent)
         }
 
+        fun refocusLocalCamera(context: Context) {
+            val intent = Intent(context, RelayForegroundService::class.java).apply {
+                action = ACTION_REFOCUS
+            }
+            context.startService(intent)
+        }
+
+        fun setResolution(context: Context, hd720p: Boolean) {
+            val intent = Intent(context, RelayForegroundService::class.java).apply {
+                action = ACTION_SET_RESOLUTION
+                putExtra(EXTRA_MAX_EDGE, if (hd720p) MAX_EDGE_720P else MAX_EDGE_480P)
+            }
+            context.startService(intent)
+        }
+
         fun enrollItem(
             context: Context,
             name: String,
@@ -989,7 +1074,8 @@ class RelayForegroundService : Service() {
             skuId: String = "",
             barcode: String = "",
             weightGrams: Double = 0.0,
-            frameCount: Int = DEFAULT_ENROLL_FRAME_COUNT
+            frameCount: Int = DEFAULT_ENROLL_FRAME_COUNT,
+            packagingType: String? = null
         ) {
             val intent = Intent(context, RelayForegroundService::class.java).apply {
                 action = ACTION_ENROLL
@@ -999,6 +1085,10 @@ class RelayForegroundService : Service() {
                 putExtra(EXTRA_ENROLL_BARCODE, barcode)
                 putExtra(EXTRA_ENROLL_WEIGHT_GRAMS, weightGrams)
                 putExtra(EXTRA_ENROLL_FRAME_COUNT, frameCount)
+                val cleanPkg = packagingType?.trim()?.takeIf { it.isNotEmpty() }
+                if (cleanPkg != null) {
+                    putExtra(EXTRA_ENROLL_PACKAGING_TYPE, cleanPkg)
+                }
             }
             context.startService(intent)
         }

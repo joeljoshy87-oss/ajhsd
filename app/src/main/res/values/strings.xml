@@ -29,6 +29,10 @@
     <string name="btn_modes_all_on">All On</string>
     <string name="btn_modes_apply">Apply</string>
     <string name="btn_enroll_item">Enroll Item</string>
+    <string name="label_stream_res">Cam</string>
+    <string name="res_480p">480p</string>
+    <string name="res_720p">720p</string>
+    <string name="btn_refocus">Refocus</string>
     <string name="enroll_dialog_title">Enroll Product &amp; Calibrate</string>
     <string name="btn_capture_enroll">Capture &amp; Enroll</string>
     <string name="btn_calibrate_scale">Calibrate Scale</string>

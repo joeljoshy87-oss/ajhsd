@@ -29,11 +29,15 @@ class Cam2HostUiStateTest {
         val state = Cam2HostUiState()
         assertFalse(state.running)
         assertFalse(state.facingFront)
+        assertFalse(state.hd720p)
+        assertEquals(640, state.maxEdge)
         assertEquals(24, state.targetFps)
         assertEquals(0, state.clients)
         assertEquals(0.0, state.fps, 1e-6)
         assertEquals("IDLE", state.statusText)
         assertEquals("", state.url)
+        assertEquals(640, Cam2HostService.maxEdgeForResolution(false))
+        assertEquals(1280, Cam2HostService.maxEdgeForResolution(true))
     }
 
     @Test

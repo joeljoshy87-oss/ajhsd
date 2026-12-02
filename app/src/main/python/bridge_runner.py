@@ -92,9 +92,23 @@ _MODALITY_SHORT_LABELS: Tuple[Tuple[str, str], ...] = (
 )
 _MODALITY_TRUE_TOKENS = frozenset({"1", "true", "on"})
 _MODALITY_FALSE_TOKENS = frozenset({"0", "false", "off"})
+_DEFAULT_POLICY: Dict[str, bool] = {"strict_rigid_barcode": False}
+_VALID_PACKAGING_TYPES = frozenset({
+    "general",
+    "auto",
+    "rigid_box",
+    "flexible_pouch",
+    "bottle",
+    "can",
+    "jar",
+    "rigid_plastic",
+    "metallic_foil",
+    "barcodeless",
+})
 
 _STATE_LOCK = threading.Lock()
 _MODALITIES: Dict[str, bool] = dict(_DEFAULT_MODALITIES)
+_POLICY: Dict[str, bool] = dict(_DEFAULT_POLICY)
 _BUNDLE_STATE: Dict[str, Any] = {
     "loaded": False,
     "bundle_dir": None,
@@ -606,6 +620,15 @@ def _get_active_modalities() -> Dict[str, bool]:
         return dict(_MODALITIES)
 
 
+def _get_active_policy() -> Dict[str, bool]:
+    """Return the active policy map from the running controller or module fallback."""
+    controller = _CONTROLLER
+    if controller is not None:
+        return controller.get_policy()
+    with _STATE_LOCK:
+        return dict(_POLICY)
+
+
 def _format_modalities_summary(modalities: Dict[str, bool]) -> str:
     """Format a concise summary string (``ALL ON`` or ``OFF: ...``) for UI display."""
     off_labels = [
@@ -722,6 +745,25 @@ def _parse_command_dict(line: str) -> Optional[Dict[str, Any]]:
         return {"action": "cmd", "payload": {"type": "tare_scale"}}
     if lower in {"modes", "status"}:
         return {"action": "cmd", "payload": {"type": "get_modalities"}}
+
+    if lower == "strict_rigid" or lower.startswith("strict_rigid ") or lower.startswith("strict_rigid\t"):
+        parts = text.split()
+        if len(parts) > 2:
+            return {"action": "error", "message": "Usage: strict_rigid [on|off]"}
+        if len(parts) == 2:
+            parsed_val = _parse_modality_bool(parts[1])
+            if parsed_val is None:
+                return {
+                    "action": "error",
+                    "message": f"Invalid state {parts[1]!r}; use on/off/1/0/true/false.",
+                }
+            target_val = parsed_val
+        else:
+            target_val = not bool(_get_active_policy().get("strict_rigid_barcode", False))
+        return {
+            "action": "cmd",
+            "payload": {"type": "set_modalities", "strict_rigid_barcode": target_val},
+        }
 
     if lower == "toggle" or lower.startswith("toggle ") or lower.startswith("toggle\t"):
         return _parse_toggle_command(text)
@@ -878,6 +920,7 @@ class _RelayController:
         self._ready_event = threading.Event()
         self._modalities_lock = threading.Lock()
         self._modalities: Dict[str, bool] = dict(_DEFAULT_MODALITIES)
+        self._policy: Dict[str, bool] = dict(_DEFAULT_POLICY)
         self._mailbox_lock = threading.Lock()
         self._latest_frame: Optional[Tuple[float, bytes]] = None
         self._dropped_frames: int = 0
@@ -970,6 +1013,29 @@ class _RelayController:
         if not snapshot.get("use_weight", True):
             with self._esp_lock:
                 self._esp_samples.clear()
+        return snapshot
+
+    def get_policy(self) -> Dict[str, bool]:
+        with self._modalities_lock:
+            return dict(self._policy)
+
+    def update_policy(self, raw_policy: Any) -> Dict[str, bool]:
+        with self._modalities_lock:
+            next_policy = dict(self._policy)
+            if isinstance(raw_policy, dict) and "strict_rigid_barcode" in raw_policy:
+                raw_val = raw_policy["strict_rigid_barcode"]
+                if raw_val is not None:
+                    parsed = _coerce_optional_bool(raw_val)
+                    next_policy["strict_rigid_barcode"] = (
+                        parsed if parsed is not None else bool(raw_val)
+                    )
+            self._policy = next_policy
+            snapshot = dict(next_policy)
+
+        with _STATE_LOCK:
+            if _CONTROLLER is self:
+                _POLICY.clear()
+                _POLICY.update(snapshot)
         return snapshot
 
     def can_accept_frame(self) -> bool:
@@ -1479,6 +1545,12 @@ class _RelayController:
                 if isinstance(raw_proto, (int, float)) and not isinstance(raw_proto, bool)
                 else None
             )
+            raw_pkg = msg.get("packaging_type")
+            packaging_type = (
+                str(raw_pkg).strip()
+                if isinstance(raw_pkg, str) and raw_pkg.strip()
+                else None
+            )
             err = (
                 msg.get("error")
                 or msg.get("error_message")
@@ -1494,8 +1566,9 @@ class _RelayController:
                     else ""
                 )
                 bc_part = f" | bc={barcode}" if barcode else ""
+                pkg_part = f" | pkg={packaging_type}" if packaging_type else ""
                 message = (
-                    f"[Enroll] Enrolled {disp_name}{w_part}{bc_part}"
+                    f"[Enroll] Enrolled {disp_name}{w_part}{bc_part}{pkg_part}"
                     " — remove item from scale to scan"
                 )
             else:
@@ -1511,6 +1584,7 @@ class _RelayController:
                     "weight_grams": weight_grams,
                     "weight_source": weight_source,
                     "barcode": barcode,
+                    "packaging_type": packaging_type,
                     "prototypes_indexed": prototypes_indexed,
                     "error": str(err) if (not ok and err) else None,
                     "message": message,
@@ -1560,14 +1634,18 @@ class _RelayController:
 
         if mtype == "modalities_state":
             snapshot = self.update_modalities(msg.get("modalities"))
+            policy_snapshot = self.update_policy(msg.get("policy"))
             summary = _format_modalities_summary(snapshot)
+            strict_on = bool(policy_snapshot.get("strict_rigid_barcode", False))
+            msg_text = f"[Modes] {summary}" + (" | strict_rigid=ON" if strict_on else "")
             _enqueue_event(
                 {
                     "type": "modalities",
                     "session_id": msg.get("session_id"),
                     "modalities": snapshot,
+                    "policy": policy_snapshot,
                     "summary": summary,
-                    "message": f"[Modes] {summary}",
+                    "message": msg_text,
                 }
             )
             return
@@ -1972,6 +2050,8 @@ def start_relay(
         _CONTROLLER = controller
         _MODALITIES.clear()
         _MODALITIES.update(_DEFAULT_MODALITIES)
+        _POLICY.clear()
+        _POLICY.update(_DEFAULT_POLICY)
     controller.start()
     return True
 
@@ -1984,6 +2064,8 @@ def stop_relay() -> None:
         _CONTROLLER = None
         _MODALITIES.clear()
         _MODALITIES.update(_DEFAULT_MODALITIES)
+        _POLICY.clear()
+        _POLICY.update(_DEFAULT_POLICY)
     if controller is not None:
         controller.stop(reason="stopped")
 
@@ -2084,6 +2166,7 @@ def send_enroll_command(
     barcode: str = "",
     weight_grams: float = 0.0,
     frame_count: int = 4,
+    packaging_type: Optional[str] = None,
 ) -> str:
     """Validate and enqueue an ``enroll_item`` command onto the active relay."""
     clean_name = str(name).strip() if name is not None else ""
@@ -2143,6 +2226,26 @@ def send_enroll_command(
     clean_sku = str(sku_id).strip() if sku_id is not None else ""
     clean_barcode = str(barcode).strip() if barcode is not None else ""
 
+    clean_pkg: Optional[str] = None
+    if packaging_type is not None:
+        if not isinstance(packaging_type, str):
+            return json.dumps(
+                {"ok": False, "action": "enroll", "message": "Invalid packaging_type."},
+                ensure_ascii=False,
+            )
+        cand_pkg = packaging_type.strip().lower()
+        if cand_pkg and cand_pkg != "general":
+            if cand_pkg not in _VALID_PACKAGING_TYPES:
+                return json.dumps(
+                    {
+                        "ok": False,
+                        "action": "enroll",
+                        "message": f"Unsupported packaging_type: {packaging_type!r}.",
+                    },
+                    ensure_ascii=False,
+                )
+            clean_pkg = cand_pkg
+
     payload: Dict[str, Any] = {
         "type": "enroll_item",
         "name": clean_name,
@@ -2152,6 +2255,8 @@ def send_enroll_command(
         "weight_grams": weight_val,
         "frame_count": fc_int,
     }
+    if clean_pkg is not None:
+        payload["packaging_type"] = clean_pkg
 
     controller = _CONTROLLER
     if controller is None:

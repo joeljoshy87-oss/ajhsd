@@ -58,6 +58,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: SharedPreferences
     private var cam2Visible = false
     private var espVisible = false
+    private var hd720p = false
+    private var sawEnrollInProgress = false
     private var pendingBtAction: (() -> Unit)? = null
     private var pendingCameraAction: (() -> Unit)? = null
     private var lastRenderedLogs: List<String>? = null
@@ -191,6 +193,8 @@ class MainActivity : AppCompatActivity() {
         if (savedEsp.isNotBlank()) {
             setEspVisible(true)
         }
+        hd720p = prefs.getBoolean(KEY_HD_720P, false)
+        updateCamControlsUi(RelayForegroundService.uiState.value)
     }
 
     private fun syncExistingBundleState() {
@@ -210,9 +214,11 @@ class MainActivity : AppCompatActivity() {
         })
         binding.etRtmpUrl.addTextChangedListener(SimpleTextWatcher { value ->
             prefs.edit().putString(KEY_RTMP_URL, value.trim()).apply()
+            updateCamControlsUi(RelayForegroundService.uiState.value)
         })
         binding.etCam2Url.addTextChangedListener(SimpleTextWatcher { value ->
             prefs.edit().putString(KEY_CAM2_URL, value.trim()).apply()
+            updateCamControlsUi(RelayForegroundService.uiState.value)
         })
         binding.etEspEndpoint.addTextChangedListener(SimpleTextWatcher { value ->
             prefs.edit().putString(KEY_ESP_URL, value.trim()).apply()
@@ -279,6 +285,32 @@ class MainActivity : AppCompatActivity() {
             showEnrollDialog()
         }
 
+        binding.btnRes480p.setOnClickListener {
+            setStreamResolution(false)
+        }
+
+        binding.btnRes720p.setOnClickListener {
+            setStreamResolution(true)
+        }
+
+        binding.btnRefocus.setOnClickListener {
+            if (!RelayForegroundService.uiState.value.isRunning) {
+                val msg = "Relay is not running."
+                RelayStateRepository.appendLog("[Cam] $msg")
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val cam1 = binding.etRtmpUrl.text?.toString()?.trim()
+            val cam2 = binding.etCam2Url.text?.toString()?.trim()
+            if (!RelayConfig.usesLocalCameraSource(cam1, cam2)) {
+                val msg = "Refocus applies to local phone:// camera sources."
+                RelayStateRepository.appendLog("[Cam] $msg")
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            RelayForegroundService.refocusLocalCamera(this)
+        }
+
         binding.etCommand.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
                 sendCommandFromInput()
@@ -303,6 +335,28 @@ class MainActivity : AppCompatActivity() {
         binding.tvToggleEsp.setText(
             if (visible) R.string.toggle_esp_hide else R.string.toggle_esp_show
         )
+    }
+
+    private fun setStreamResolution(is720p: Boolean) {
+        hd720p = is720p
+        prefs.edit().putBoolean(KEY_HD_720P, is720p).apply()
+        updateCamControlsUi(RelayForegroundService.uiState.value)
+        if (RelayForegroundService.uiState.value.isRunning) {
+            RelayForegroundService.setResolution(this, is720p)
+        }
+    }
+
+    private fun updateCamControlsUi(state: RelayUiState) {
+        binding.btnRes480p.backgroundTintList = ColorStateList.valueOf(
+            if (!hd720p) COLOR_START_GREEN else COLOR_SURFACE_PILL
+        )
+        binding.btnRes720p.backgroundTintList = ColorStateList.valueOf(
+            if (hd720p) COLOR_START_GREEN else COLOR_SURFACE_PILL
+        )
+        val cam1 = binding.etRtmpUrl.text?.toString()?.trim()
+        val cam2 = binding.etCam2Url.text?.toString()?.trim()
+        val hasLocalCam = RelayConfig.usesLocalCameraSource(cam1, cam2)
+        binding.btnRefocus.alpha = if (state.isRunning && hasLocalCam) 1.0f else 0.55f
     }
 
     private fun ensureCameraPermission(onGranted: () -> Unit) {
@@ -950,13 +1004,19 @@ class MainActivity : AppCompatActivity() {
 
         val launchRelay = {
             val bundleDir = MobileZipManager.getBundleDir(this).absolutePath
+            val maxEdge = if (hd720p) {
+                RelayForegroundService.MAX_EDGE_720P
+            } else {
+                RelayForegroundService.MAX_EDGE_480P
+            }
             RelayForegroundService.startRelay(
                 context = this,
                 colabUrl = colabUrl,
                 rtmpUrl = rtmpUrl,
                 cam2Url = cam2Url,
                 bundleDir = bundleDir,
-                espUrl = espEndpoint
+                espUrl = espEndpoint,
+                maxEdge = maxEdge
             )
         }
         val afterCameraCheck = {
@@ -1060,6 +1120,56 @@ class MainActivity : AppCompatActivity() {
             InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
         )
         container.addView(etWeight)
+
+        container.addView(makeLabel("Packaging Type", topMarginDp = 10))
+        var selectedPackagingType = PACKAGING_OPTIONS[0].first
+        val packagingRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(4)
+            }
+        }
+        val packagingButtons = ArrayList<Pair<String, MaterialButton>>(PACKAGING_OPTIONS.size)
+        fun syncPackagingButtons() {
+            for ((pkgValue, btn) in packagingButtons) {
+                val active = pkgValue == selectedPackagingType
+                btn.backgroundTintList = ColorStateList.valueOf(
+                    if (active) COLOR_START_GREEN else COLOR_SURFACE_PILL
+                )
+            }
+        }
+        PACKAGING_OPTIONS.forEachIndexed { idx, (pkgValue, pkgLabel) ->
+            val btn = MaterialButton(this).apply {
+                text = pkgLabel
+                setAllCaps(false)
+                setTextColor(COLOR_TEXT_PRIMARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                insetTop = 0
+                insetBottom = 0
+                minWidth = 0
+                setPadding(dp(8), 0, dp(8), 0)
+                cornerRadius = dp(6)
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    dp(38),
+                    1f
+                ).apply {
+                    if (idx > 0) marginStart = dp(6)
+                }
+                setOnClickListener {
+                    selectedPackagingType = pkgValue
+                    syncPackagingButtons()
+                }
+            }
+            packagingButtons.add(pkgValue to btn)
+            packagingRow.addView(btn)
+        }
+        syncPackagingButtons()
+        container.addView(packagingRow)
 
         val divider = View(this).apply {
             setBackgroundColor(COLOR_DISABLED_GRAY)
@@ -1211,7 +1321,8 @@ class MainActivity : AppCompatActivity() {
                     skuId = skuId,
                     barcode = barcode,
                     weightGrams = weightGrams,
-                    frameCount = ENROLL_FRAME_COUNT
+                    frameCount = ENROLL_FRAME_COUNT,
+                    packagingType = selectedPackagingType
                 )
                 Toast.makeText(this@MainActivity, "Capturing $ENROLL_FRAME_COUNT frames for $name...", Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
@@ -1375,10 +1486,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (state.enrollInProgress) {
+            sawEnrollInProgress = true
             binding.btnEnroll.text = "Enrolling..."
         } else {
             binding.btnEnroll.setText(R.string.btn_enroll_item)
+            if (sawEnrollInProgress && state.enrollStatusText.isNotBlank()) {
+                sawEnrollInProgress = false
+                Toast.makeText(this, state.enrollStatusText, Toast.LENGTH_LONG).show()
+            }
         }
+        updateCamControlsUi(state)
 
         if (state.logs !== lastRenderedLogs && state.logs != lastRenderedLogs) {
             lastRenderedLogs = state.logs
@@ -1444,8 +1561,15 @@ class MainActivity : AppCompatActivity() {
         private const val KEY_RTMP_URL = "rtmp_url"
         private const val KEY_CAM2_URL = "cam2_url"
         private const val KEY_ESP_URL = "esp_url"
+        private const val KEY_HD_720P = "hd_720p"
         private const val BLE_SCAN_TIMEOUT_MS = 5_000L
         private const val ENROLL_FRAME_COUNT = 4
+
+        private val PACKAGING_OPTIONS = listOf(
+            "auto" to "Auto (AI)",
+            "rigid_box" to "Rigid",
+            "flexible_pouch" to "Pouch"
+        )
 
         private val COLOR_GREEN = Color.parseColor("#3FB950")
         private val COLOR_RED = Color.parseColor("#F85149")
